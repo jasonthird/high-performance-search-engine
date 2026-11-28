@@ -47,6 +47,7 @@ pub use crate::query::run_ranked_with;
 #[derive(Parser)]
 #[command(
     name = "high-performance-search-engine",
+    version = env!("HIPS_BUILD_VERSION"),
     about = "MVP search engine: BM25 over an inverted index with exact Block-Max WAND"
 )]
 struct Cli {
