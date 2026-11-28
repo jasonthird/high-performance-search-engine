@@ -99,6 +99,7 @@ cargo install --path . --features semantic     # installs `hips`
 hips index-repo --root .                        # once; later runs are incremental
 hips search --root . --query "where do we validate auth tokens"
 hips status --root .                            # what is indexed, watcher, sessions
+hips --version                                  # commit (+ -dirty), features, target it was built from
 ```
 
 The grammar loader pins the `grammars-v1` release. Those assets must be
