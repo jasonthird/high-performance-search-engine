@@ -6,7 +6,7 @@ already retrieves with, so it cannot add information; it was never measured.
 This benchmark measures it, and compares small cross-encoders that read the
 query and each candidate chunk together.
 
-It reuses the [gemma4agentcomp setup](../gemma/README.md): 129 task snapshots,
+It reuses the [OSS Python issues benchmark setup](../oss-issues/README.md): 129 task snapshots,
 code-only 80-line windows with a 60-line stride, issue/idq/agent queries
 bounded to 8,000 characters, and file-level R@k for the first reference file.
 Each variant is cut to 20 chunks before duplicate paths collapse.
@@ -44,6 +44,40 @@ python3 scripts/report_rerank.py --results target/rerank-bench
 The worker loads the static word table only because it shares the static
 query benchmark's binary; static variants are not reported here. `--limit 4`
 runs a balanced smoke test, and completed tasks resume when inputs match.
+
+## Candidate autoresearch
+
+The `static_query` benchmark worker emits the top 50 hybrid, embedding and
+BM25 chunks. Generate pools with `scripts/bench_static_query.py` and the
+corresponding labeled query JSONL and task snapshots. Replay saved pools to
+compare candidate depths of 20 and 50, BM25 shares of 0%, 20% and 40%, and
+overlap bonuses of 0, 0.5 and 1. The 20% setting reserves 4 or 10 BM25 slots
+and fills the rest from the embedding list, skipping duplicate chunk IDs.
+The overlap bonus adds a fraction of the weaker reciprocal-rank contribution
+to the stronger one. A bonus of 1 applies standard RRF to the selected pool.
+
+```sh
+python3 scripts/autoresearch_rerank.py regression --raw target/pools/raw.jsonl \
+  --queries benchmarks/oss-issues/queries.jsonl --out target/rerank-regression.json
+
+python3 scripts/autoresearch_rerank.py tune --raw target/dev-pools/raw.jsonl \
+  --queries path/to/dev-queries.jsonl --out target/rerank-dev.json \
+  --freeze target/rerank-frozen.json
+
+python3 scripts/autoresearch_rerank.py holdout --raw target/holdout-pools/raw.jsonl \
+  --queries path/to/holdout-queries.jsonl --out target/rerank-holdout.json \
+  --freeze target/rerank-frozen.json
+```
+
+Assign forks and mirrors the same `repo_family` in both research label files
+before running the sweep. The runner checks for shared repository and family
+names, repo/task pairs, base commits, and normalized queries of at least 12
+tokens. The Gemma labels are reserved for regression runs. `tune` freezes the
+best repository-macro file MRR, breaking ties in favor of shallower pools
+and smaller bonuses. `holdout` scores only the frozen setting and its
+same-depth hybrid baseline. The report records input hashes, file MRR and
+recall@10 from the first 20 chunks, and reference-file coverage across each
+full candidate pool.
 
 ## Findings (2026-10-12, full 129-task run)
 
