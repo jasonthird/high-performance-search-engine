@@ -376,7 +376,7 @@ mod tests {
     fn searches_existing_document_vectors_without_loading_a_model() {
         use crate::{
             indexer::{self, InputDoc},
-            query::{self, FusionArg, PqMode, RankMode, SearchOpts},
+            query::{self, PqMode, RankMode, SearchOpts},
             reorder::ReorderStrategy,
             searcher::AnyIndex,
             storage,
@@ -405,13 +405,9 @@ mod tests {
         let opts = SearchOpts {
             mode: RankMode::Semantic,
             semantic_candidates: 20,
-            fusion: FusionArg::Weighted,
-            alpha: 0.15,
-            rrf_k: 60.0,
-            nprobe: 0,
             pq: PqMode::Off,
-            ann_ef: 128,
             exact_vectors: true,
+            ..SearchOpts::default()
         };
         let run = query::run_ranked_with(&index, &encoder, "user", 1, &opts).unwrap();
         assert_eq!(run.results[0].id, "relevant");

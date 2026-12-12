@@ -24,6 +24,7 @@ use crate::postings::TermPostings;
 /// A single-layout index is segment 0.
 pub struct DocScope {
     allowed: Vec<Vec<u64>>,
+    seg_matched: Vec<usize>,
     matched: usize,
 }
 
@@ -35,6 +36,7 @@ impl DocScope {
                 .iter()
                 .map(|&n| vec![0u64; (n as usize).div_ceil(64)])
                 .collect(),
+            seg_matched: vec![0; segment_sizes.len()],
             matched: 0,
         }
     }
@@ -43,6 +45,7 @@ impl DocScope {
         let words = &mut self.allowed[segment];
         if !bit_is_set(words, doc) {
             set_bit(words, doc);
+            self.seg_matched[segment] += 1;
             self.matched += 1;
         }
     }
@@ -51,15 +54,18 @@ impl DocScope {
     pub fn allow_range(&mut self, segment: usize, start: u32, len: u32) {
         let words = &mut self.allowed[segment];
         let (mut doc, end) = (start, start + len);
+        let mut added = 0usize;
         while doc < end {
             let word = (doc / 64) as usize;
             let lo = doc % 64;
             let take = (64 - lo).min(end - doc);
             let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << lo };
-            self.matched += (mask & !words[word]).count_ones() as usize;
+            added += (mask & !words[word]).count_ones() as usize;
             words[word] |= mask;
             doc += take;
         }
+        self.seg_matched[segment] += added;
+        self.matched += added;
     }
 
     pub fn contains(&self, segment: usize, doc: u32) -> bool {
@@ -73,16 +79,24 @@ impl DocScope {
         self.matched
     }
 
+    /// In-scope documents in a single segment (tombstones excluded).
+    pub fn segment_matched(&self, segment: usize) -> usize {
+        self.seg_matched.get(segment).copied().unwrap_or(0)
+    }
+
     /// Drop tombstoned documents: `deleted` is the segment's tombstone
     /// bitmap (empty when nothing is deleted). Word-wise, so the cost is
     /// the bitmap length, not the document count.
     pub fn exclude(&mut self, segment: usize, deleted: &[u64]) {
         let words = &mut self.allowed[segment];
+        let mut dropped_total = 0usize;
         for (w, d) in words.iter_mut().zip(deleted) {
             let dropped = (*w & *d).count_ones() as usize;
             *w &= !*d;
-            self.matched -= dropped;
+            dropped_total += dropped;
         }
+        self.seg_matched[segment] -= dropped_total;
+        self.matched -= dropped_total;
     }
 
     pub fn num_segments(&self) -> usize {

@@ -13,21 +13,31 @@ use crate::pq::PqIndex;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Fusion {
-    /// `alpha * norm(bm25) + (1 - alpha) * cosine`.
+    /// `alpha * norm(bm25) + (1 - alpha) * cosine` (per-query min-max BM25).
     Weighted { alpha: f32 },
+    /// `alpha * (bm25 / (bm25 + bm25_k)) + (1 - alpha) * cosine` (saturating
+    /// absolute BM25 normalization: weak filler hits stay near 0 while rare
+    /// exact identifier hits saturate smoothly toward 1).
+    Saturated { alpha: f32, bm25_k: f32 },
     /// Reciprocal rank fusion with constant `k` (Cormack et al., 2009).
     Rrf { k: f32 },
 }
 
 impl Fusion {
     pub fn weighted(alpha: f32) -> Self {
-        Self::Weighted {
-            alpha: alpha.clamp(0.0, 1.0),
-        }
+        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+        Self::Weighted { alpha: a }
+    }
+
+    pub fn saturated(alpha: f32, bm25_k: f32) -> Self {
+        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+        let k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
+        Self::Saturated { alpha: a, bm25_k: k }
     }
 
     pub fn rrf(k: f32) -> Self {
-        Self::Rrf { k: k.max(0.0) }
+        let kk = if k.is_finite() { k.max(0.0) } else { 60.0 };
+        Self::Rrf { k: kk }
     }
 }
 
@@ -119,8 +129,10 @@ pub fn merge_retrieve_ivf_filtered(
     if k == 0 {
         return Vec::new();
     }
-    let pool = pool.max(k);
-    let sem_hits = semantic_pool_filtered(embeddings, query, pool, ivf, nprobe, pq, accept);
+    // `k == usize::MAX` requests the full fused union for post-processing;
+    // keep the caller's configured semantic pool rather than expanding to all vectors.
+    let sem_pool = if k == usize::MAX { pool } else { pool.max(k) };
+    let sem_hits = semantic_pool_filtered(embeddings, query, sem_pool, ivf, nprobe, pq, accept);
 
     // Union keyed by doc_id. Ranks are positions in each original list
     // (0 = not on that list), which is what RRF needs.
@@ -166,7 +178,7 @@ fn fuse_and_truncate(rows: &mut Vec<HybridHit>, fusion: Fusion, k: usize) -> Vec
     let mut bm25_rank = vec![0usize; n];
     let mut sem_rank = vec![0usize; n];
     match fusion {
-        Fusion::Weighted { .. } => {}
+        Fusion::Weighted { .. } | Fusion::Saturated { .. } => {}
         Fusion::Rrf { .. } => {
             let mut order: Vec<usize> = (0..n).collect();
             order.sort_by(|&a, &b| {
@@ -217,6 +229,16 @@ fn fuse_union(
                     1.0
                 } else {
                     (r.bm25 - lo) / span
+                };
+                r.score = alpha * n + (1.0 - alpha) * r.semantic;
+            }
+        }
+        Fusion::Saturated { alpha, bm25_k } => {
+            for r in rows.iter_mut() {
+                let n = if r.bm25 <= 0.0 {
+                    0.0
+                } else {
+                    r.bm25 / (r.bm25 + bm25_k)
                 };
                 r.score = alpha * n + (1.0 - alpha) * r.semantic;
             }
@@ -494,6 +516,41 @@ mod tests {
         }
         assert!(segmented_semantic_pool(&stores, &|_, _| false, &query, 10).is_empty());
     }
+
+    #[test]
+    fn merge_retrieve_ivf_filtered_usize_max_respects_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let vecs: Vec<Vec<f32>> = (0..64)
+            .map(|i| {
+                let mut v = vec![1.0, (i as f32) * 0.05, 0.0, 0.0];
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            })
+            .collect();
+        crate::embeddings::write_f16(dir.path(), 4, &vecs).unwrap();
+        let store = EmbeddingStore::open(dir.path()).unwrap();
+        let query = [1.0, 0.0, 0.0, 0.0];
+        let bm25 = vec![
+            SearchHit { doc_id: 60, score: 5.0 },
+            SearchHit { doc_id: 61, score: 4.0 },
+        ];
+        // `k = usize::MAX` must return the full fused union bounded by `pool` (5) + `bm25` (2) <= 7,
+        // NOT materialize all 64 vectors in the store.
+        let fused = merge_retrieve_ivf_filtered(
+            &bm25,
+            &store,
+            &query,
+            Fusion::weighted(0.25),
+            usize::MAX,
+            5,
+            None,
+            0,
+            None,
+            None,
+        );
+        assert!(fused.len() <= 7, "expected <= 7 fused hits, got {}", fused.len());
+        assert!(fused.len() >= 5);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -548,12 +605,36 @@ pub struct VectorSearchStats {
     pub graph_fallbacks: usize,
 }
 
-/// Route through per-segment HNSW when present; missing/stale graphs and an
-/// explicit exact request use the parallel scan. Dead nodes are routing nodes,
-/// never results. Only candidate generation is approximate; scores stay FP16.
+/// When a `path_glob` scope leaves at most this many live documents in a
+/// segment, bypass HNSW and scan the in-scope bitmap directly with exact FP16
+/// SIMD dot products. HNSW at `ef=128` typically evaluates ~1,500–3,000
+/// distances anyway, so scanning <= 2,048 in-scope vectors directly is both
+/// 100% exact (eliminating scoped HNSW recall loss) and faster.
+pub const SMALL_SCOPE_EXACT_LIMIT: usize = 2048;
+
+/// Route through per-segment HNSW when present; missing/stale graphs, small
+/// `path_glob` scopes, and an explicit exact request use the parallel scan.
+/// Dead nodes are routing nodes, never results. Only candidate generation is
+/// approximate; scores stay FP16.
 pub fn segmented_semantic_pool_with_options(
     stores: &SegmentStores,
     live: &(dyn Fn(usize, u32) -> bool + Sync),
+    query: &[f32],
+    pool: usize,
+    ef: usize,
+    exact: bool,
+) -> (Vec<SegHybridHit>, VectorSearchStats) {
+    segmented_semantic_pool_scoped(stores, live, None, query, pool, ef, exact)
+}
+
+/// Scoped variant of [`segmented_semantic_pool_with_options`]: skips segments
+/// with zero in-scope documents, bypasses HNSW on narrow scopes
+/// (`segment_matched <= SMALL_SCOPE_EXACT_LIMIT`), and iterates only set bits
+/// of the scope bitmap during exact scans.
+pub fn segmented_semantic_pool_scoped(
+    stores: &SegmentStores,
+    live: &(dyn Fn(usize, u32) -> bool + Sync),
+    scope: Option<&crate::scope::DocScope>,
     query: &[f32],
     pool: usize,
     ef: usize,
@@ -571,13 +652,23 @@ pub fn segmented_semantic_pool_with_options(
             if exact {
                 return None;
             }
+            if let Some(sc) = scope {
+                if sc.segment_matched(si) <= SMALL_SCOPE_EXACT_LIMIT {
+                    return None;
+                }
+            }
             let store = store.as_ref()?;
             let graph = store.hnsw()?;
-            Some((si, graph.search(store, query, pool, ef, &|id| live(si, id))))
+            Some((
+                si,
+                graph.search(store, query, pool, ef, &|id| {
+                    live(si, id) && scope.is_none_or(|sc| sc.contains(si, id))
+                }),
+            ))
         })
         .collect();
     let excluded: std::collections::HashSet<_> = routed.iter().map(|(si, _)| *si).collect();
-    let (mut rows, scored) = segmented_exact_pool(stores, live, query, pool, &excluded);
+    let (mut rows, scored) = segmented_exact_pool_scoped(stores, live, scope, query, pool, &excluded);
     let mut stats = VectorSearchStats {
         distance_computations: scored,
         graph_segments: routed.len(),
@@ -585,7 +676,11 @@ pub fn segmented_semantic_pool_with_options(
             .stores
             .iter()
             .enumerate()
-            .filter(|(si, s)| s.is_some() && !excluded.contains(si))
+            .filter(|(si, s)| {
+                s.is_some()
+                    && !excluded.contains(si)
+                    && scope.is_none_or(|sc| sc.segment_matched(*si) > 0)
+            })
             .count(),
         graph_fallbacks: 0,
     };
@@ -616,6 +711,17 @@ fn segmented_exact_pool(
     pool: usize,
     excluded: &std::collections::HashSet<usize>,
 ) -> (Vec<SegHybridHit>, usize) {
+    segmented_exact_pool_scoped(stores, live, None, query, pool, excluded)
+}
+
+fn segmented_exact_pool_scoped(
+    stores: &SegmentStores,
+    live: &(dyn Fn(usize, u32) -> bool + Sync),
+    scope: Option<&crate::scope::DocScope>,
+    query: &[f32],
+    pool: usize,
+    excluded: &std::collections::HashSet<usize>,
+) -> (Vec<SegHybridHit>, usize) {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     let scored = AtomicUsize::new(0);
@@ -640,6 +746,11 @@ fn segmented_exact_pool(
         if excluded.contains(&si) {
             continue;
         }
+        if let Some(sc) = scope {
+            if sc.segment_matched(si) == 0 {
+                continue;
+            }
+        }
         let n = store.as_ref().map(|s| s.num_docs()).unwrap_or(0);
         let mut at = 0u32;
         while at < n {
@@ -654,25 +765,53 @@ fn segmented_exact_pool(
             let store = stores.stores[si]
                 .as_ref()
                 .expect("ranges only cover segments with stores");
-            let mut chunk_rows = Vec::with_capacity((end - start) as usize);
-            for doc_id in start..end {
-                if !live(si, doc_id) {
-                    continue;
+            let mut chunk_rows = Vec::new();
+            if let Some(sc) = scope {
+                // Sparse word-wise iteration over set bits in [start, end).
+                let bits = sc.segment_bits(si);
+                let first_word = (start / 64) as usize;
+                let last_word = ((end - 1) / 64) as usize;
+                for (wi, &word_raw) in bits
+                    .iter()
+                    .enumerate()
+                    .skip(first_word)
+                    .take(last_word.saturating_sub(first_word) + 1)
+                {
+                    let mut w = word_raw;
+                    while w != 0 {
+                        let bit = w.trailing_zeros();
+                        let doc_id = (wi as u32) * 64 + bit;
+                        w &= w - 1;
+                        if doc_id < start || doc_id >= end || !live(si, doc_id) {
+                            continue;
+                        }
+                        let sem = store.cosine(doc_id, query);
+                        chunk_rows.push(SegHybridHit {
+                            segment: si,
+                            doc_id,
+                            score: sem,
+                            bm25: 0.0,
+                            semantic: sem,
+                        });
+                    }
                 }
-                let sem = store.cosine(doc_id, query);
-                chunk_rows.push(SegHybridHit {
-                    segment: si,
-                    doc_id,
-                    score: sem,
-                    bm25: 0.0,
-                    semantic: sem,
-                });
+            } else {
+                chunk_rows.reserve((end - start) as usize);
+                for doc_id in start..end {
+                    if !live(si, doc_id) {
+                        continue;
+                    }
+                    let sem = store.cosine(doc_id, query);
+                    chunk_rows.push(SegHybridHit {
+                        segment: si,
+                        doc_id,
+                        score: sem,
+                        bm25: 0.0,
+                        semantic: sem,
+                    });
+                }
             }
-            // Keep only this range's best `pool`; the global merge below
-            // cannot need more than that from one range.
             scored.fetch_add(chunk_rows.len(), AtomicOrdering::Relaxed);
-            // The merge does not require sorted ranges. Use the same total
-            // ordering locally and globally so tied scores keep the right ids.
             if chunk_rows.len() > pool {
                 chunk_rows.select_nth_unstable_by(pool, compare);
                 chunk_rows.truncate(pool);
@@ -750,6 +889,16 @@ pub fn segmented_fuse(
                     1.0
                 } else {
                     (r.bm25 - lo) / span
+                };
+                r.score = alpha * n + (1.0 - alpha) * r.semantic;
+            }
+        }
+        Fusion::Saturated { alpha, bm25_k } => {
+            for r in rows.iter_mut() {
+                let n = if r.bm25 <= 0.0 {
+                    0.0
+                } else {
+                    r.bm25 / (r.bm25 + bm25_k)
                 };
                 r.score = alpha * n + (1.0 - alpha) * r.semantic;
             }

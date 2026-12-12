@@ -1108,7 +1108,13 @@ fn cmd_search(
     // caller's `--root` is a subdirectory of it, show paths relative to the
     // caller so the printed location opens from where the caller stands.
     let rebase = id_rebaser(index_dir, root);
-    let log = |mode: RankMode, took_ms: f64, hits: Vec<String>| {
+    let log = |mode: RankMode,
+               took_ms: f64,
+               build_pairs: &dyn Fn() -> Vec<(String, usagelog::HitScore)>| {
+        if !usagelog::enabled() {
+            return;
+        }
+        let (hits, hit_scores): (Vec<_>, Vec<_>) = build_pairs().into_iter().unzip();
         usagelog::record(&usagelog::UsageEvent {
             ts: usagelog::now_secs(),
             source: "cli",
@@ -1123,6 +1129,10 @@ fn cmd_search(
             n_hits: hits.len(),
             took_ms,
             hits,
+            hit_scores: Some(hit_scores),
+            scope_matched: None,
+            query_cache_hit: None,
+            ensure_fresh_ms: None,
         });
     };
     // Hybrid is the default, but it needs an encoder build and stored
@@ -1174,11 +1184,22 @@ fn cmd_search(
         } else {
             print_compact(outcome.results.iter().map(|r| (r.id.as_str(), r.title.as_str())));
         }
-        log(
-            RankMode::Bm25,
-            outcome.took_ms,
-            outcome.results.iter().map(|r| r.id.clone()).collect(),
-        );
+        log(RankMode::Bm25, outcome.took_ms, &|| {
+            outcome
+                .results
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        usagelog::HitScore {
+                            score: r.score,
+                            bm25: Some(r.score),
+                            semantic: None,
+                        },
+                    )
+                })
+                .collect()
+        });
         return Ok(());
     }
     #[cfg(feature = "semantic")]
@@ -1195,11 +1216,22 @@ fn cmd_search(
     for r in timed.results.iter_mut() {
         r.id = rebase(&r.id);
     }
-    log(
-        opts.mode,
-        timed.total_ms,
-        timed.results.iter().map(|r| r.id.clone()).collect(),
-    );
+    log(opts.mode, timed.total_ms, &|| {
+        timed
+            .results
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    usagelog::HitScore {
+                        score: r.score,
+                        bm25: (opts.mode != RankMode::Semantic).then_some(r.bm25),
+                        semantic: Some(r.semantic),
+                    },
+                )
+            })
+            .collect()
+    });
     if json {
         print_json(timed.results.iter().map(|r| (r.id.as_str(), r.title.as_str(), r.score)));
         return Ok(());
@@ -1835,8 +1867,8 @@ fn cmd_eval_code(
         ]
     };
     println!(
-        "{:<10} {:>8} {:>10} {:>10} {:>10} {:>10}",
-        "mode", "n", "MRR", "R@5", "R@10", "nDCG@10"
+        "{:<10} {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "mode", "n", "P@1", "R@1", "F1@1", "P@3", "R@3", "F1@3", "P@5", "R@5", "F1@5", "R@10", "MRR"
     );
     #[cfg(feature = "semantic")]
     let embedder = if lexical_only {
@@ -1878,13 +1910,20 @@ fn cmd_eval_code(
         }
         let m = crate::eval::evaluate(&ranked, &rels);
         println!(
-            "{:<10} {:>8} {:>10.3} {:>10.3} {:>10.3} {:>10.3}",
+            "{:<10} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3}",
             format!("{mode:?}").to_lowercase(),
             m.n,
-            m.mrr,
+            m.precision_at_1,
+            m.recall_at_1,
+            m.f1_at_1,
+            m.precision_at_3,
+            m.recall_at_3,
+            m.f1_at_3,
+            m.precision_at_5,
             m.recall_at_5,
+            m.f1_at_5,
             m.recall_at_10,
-            m.ndcg_at_10
+            m.mrr
         );
     }
     Ok(())

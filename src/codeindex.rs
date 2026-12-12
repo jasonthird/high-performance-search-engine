@@ -331,6 +331,52 @@ impl RepoIndexer {
         &self.root
     }
 
+    /// Point this indexer at another repository root and index directory while
+    /// keeping any already-loaded encoder resident (useful for multi-snapshot
+    /// benchmarks that want identical production indexing without reloading
+    /// weights on every snapshot).
+    ///
+    /// Contract: `index_dir` must either be empty/fresh (no `repo.json`) or
+    /// belong to the same canonical `root` so incremental stat reuse cannot
+    /// inherit another repository's chunks.
+    pub fn retarget(&mut self, root: &Path, index_dir: &Path) -> anyhow::Result<()> {
+        let canon = root
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", root.display()))?;
+        let manifest_path = index_dir.join(MANIFEST_FILE);
+        match std::fs::read_to_string(&manifest_path) {
+            Ok(text) => {
+                let existing: Manifest = serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "retarget refused: unreadable or malformed {}",
+                        manifest_path.display()
+                    )
+                })?;
+                let existing_canon = Path::new(&existing.root)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(&existing.root));
+                if existing_canon != canon {
+                    anyhow::bail!(
+                        "retarget refused: {} holds an index for {}, not {}",
+                        index_dir.display(),
+                        existing.root,
+                        canon.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "retarget refused: unreadable or malformed {}",
+                    manifest_path.display()
+                )));
+            }
+        }
+        self.root = canon;
+        self.index_dir = index_dir.to_path_buf();
+        Ok(())
+    }
+
     /// Whether the encoder is resident. The watcher uses this to decide
     /// when an idle process is holding the model's memory for nothing.
     pub fn encoder_loaded(&self) -> bool {
@@ -1413,6 +1459,38 @@ mod merge_recovery_tests {
         assert_eq!(index.num_segments(), 1);
         assert_eq!(index.num_docs_live(), 1);
         assert!(!indexer.encoder_loaded());
+    }
+
+    #[test]
+    fn retarget_refuses_malformed_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("repo_a");
+        let root_b = temp.path().join("repo_b");
+        let idx_dir = temp.path().join("idx");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&idx_dir).unwrap();
+        std::fs::write(idx_dir.join(MANIFEST_FILE), "{ not valid json").unwrap();
+
+        let mut indexer = RepoIndexer::new(&root_a, &temp.path().join("idx_a"), BuildOpts::default()).unwrap();
+        let err = indexer.retarget(&root_b, &idx_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("unreadable or malformed"),
+            "unexpected error: {err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let loop_dir = temp.path().join("idx_loop");
+            std::fs::create_dir_all(&loop_dir).unwrap();
+            let link = loop_dir.join(MANIFEST_FILE);
+            std::os::unix::fs::symlink(&link, &link).unwrap();
+            let err = indexer.retarget(&root_b, &loop_dir).unwrap_err();
+            assert!(
+                err.to_string().contains("unreadable or malformed"),
+                "symlink loop must be refused, got: {err}"
+            );
+        }
     }
 
 }

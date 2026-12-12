@@ -69,6 +69,13 @@ pub struct Server {
     manifest_mtime: Option<std::time::SystemTime>,
 }
 
+struct SearchLogMeta {
+    started: std::time::Instant,
+    scope_matched: Option<usize>,
+    query_cache_hit: Option<bool>,
+    ensure_fresh_ms: Option<f64>,
+}
+
 impl Server {
     /// Prepare the index (building it if absent) and start watching.
     pub fn start(mut config: ServerConfig) -> anyhow::Result<Self> {
@@ -560,7 +567,9 @@ impl Server {
         anyhow::ensure!(mode.is_none_or(|m| matches!(m, "hybrid" | "semantic" | "lexical")),
             "`mode` must be hybrid, semantic, or lexical");
 
+        let fresh_started = std::time::Instant::now();
         let repaired_embeddings = self.ensure_fresh(mode != Some("lexical"))?;
+        let ensure_fresh_ms = fresh_started.elapsed().as_secs_f64() * 1e3;
 
         let started = std::time::Instant::now();
         let effective_mode = mode.unwrap_or(if self.hybrid_enabled() { "hybrid" } else { "lexical" });
@@ -575,7 +584,19 @@ impl Server {
                 let (scope, cached) = self.index()?.scope_for_glob(glob);
                 if scope.matched() == 0 {
                     let text = self.unmatched_scope_message(glob);
-                    self.log_search(&query, mode, top_k, path_glob.as_deref(), &[], started);
+                    self.log_search(
+                        &query,
+                        mode,
+                        top_k,
+                        path_glob.as_deref(),
+                        &[],
+                        SearchLogMeta {
+                            started,
+                            scope_matched: Some(0),
+                            query_cache_hit: None,
+                            ensure_fresh_ms: Some(ensure_fresh_ms),
+                        },
+                    );
                     self.last_search = Some(json!({
                         "requested_mode": mode.unwrap_or("auto"),
                         "effective_mode": effective_mode,
@@ -606,7 +627,19 @@ impl Server {
         let query_cache_hit = query_cache_hit || (effective_mode != "lexical"
             && self.indexer.encoder_diagnostics()["query_disk_hits"].as_u64().unwrap_or(0) > disk_hits_before);
         debug_assert!(hits.iter().all(|h| path_glob.as_ref().is_none_or(|g| repo::path_glob_match(g, &h.path))));
-        self.log_search(&query, mode, top_k, path_glob.as_deref(), &hits, started);
+        self.log_search(
+            &query,
+            mode,
+            top_k,
+            path_glob.as_deref(),
+            &hits,
+            SearchLogMeta {
+                started,
+                scope_matched: scope.as_ref().map(|s| s.matched()),
+                query_cache_hit: (effective_mode != "lexical").then_some(query_cache_hit),
+                ensure_fresh_ms: Some(ensure_fresh_ms),
+            },
+        );
 
         self.last_search = Some(json!({
             "requested_mode": mode.unwrap_or("auto"),
@@ -694,8 +727,11 @@ impl Server {
         top_k: usize,
         path_glob: Option<&str>,
         hits: &[Hit],
-        started: std::time::Instant,
+        meta: SearchLogMeta,
     ) {
+        if !usagelog::enabled() {
+            return;
+        }
         usagelog::record(&usagelog::UsageEvent {
             ts: usagelog::now_secs(),
             source: "mcp",
@@ -710,8 +746,20 @@ impl Server {
             top_k,
             path_glob,
             n_hits: hits.len(),
-            took_ms: started.elapsed().as_secs_f64() * 1e3,
+            took_ms: meta.started.elapsed().as_secs_f64() * 1e3,
             hits: hits.iter().map(|h| h.id.clone()).collect(),
+            hit_scores: Some(
+                hits.iter()
+                    .map(|h| usagelog::HitScore {
+                        score: h.score,
+                        bm25: h.components.map(|(b, _)| b),
+                        semantic: h.components.map(|(_, s)| s),
+                    })
+                    .collect(),
+            ),
+            scope_matched: meta.scope_matched,
+            query_cache_hit: meta.query_cache_hit,
+            ensure_fresh_ms: meta.ensure_fresh_ms,
         });
     }
 

@@ -238,7 +238,7 @@ mod hybrid {
     use super::*;
     use high_performance_search_engine::embeddings::{l2_normalize, write_f16};
     use high_performance_search_engine::query::{
-        self, FusionArg, PqMode, QueryEncoder, RankMode, SearchOpts,
+        self, PqMode, QueryEncoder, RankMode, SearchOpts,
     };
 
     /// A query encoder that returns one fixed vector: the test controls
@@ -261,13 +261,14 @@ mod hybrid {
         SearchOpts {
             mode,
             semantic_candidates: 20,
-            fusion: FusionArg::Weighted,
             alpha: 0.15,
-            rrf_k: 60.0,
-            nprobe: 0,
             pq: PqMode::Off,
-            ann_ef: 128,
             exact_vectors: true,
+            max_per_file: 0,
+            symbol_boost: 0.0,
+            demote_boilerplate: false,
+            second_chunk_boost: 0.0,
+            ..SearchOpts::default()
         }
     }
 
@@ -347,5 +348,91 @@ mod hybrid {
         assert_eq!(hybrid.results[0].id, "src/c.rs:1-2");
         assert!((hybrid.results[1].score - 0.15).abs() < 1e-3);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn small_scope_automatically_bypasses_hnsw_and_single_index_respects_pool() {
+        use high_performance_search_engine::hnsw::HnswIndex;
+
+        // Build a segmented index with an HNSW graph attached, then verify a narrow
+        // scope automatically routes through exact scoring without `exact_vectors: true`.
+        let dir = temp_dir("hybrid-auto-bypass");
+        let mut docs = Vec::new();
+        let mut vecs = Vec::new();
+        for i in 0..32usize {
+            let prefix = if i < 2 { "narrow" } else { "bulk" };
+            docs.push(InputDoc {
+                id: format!("{prefix}/f{i}.rs:1-10"),
+                title: format!("{prefix}/f{i}.rs::fn_{i}"),
+                body: format!("token_{i} shared"),
+            });
+            let v = if i == 1 {
+                unit([1.0, 0.0, 0.0, 0.0])
+            } else {
+                unit([0.0, 1.0, (i as f32) * 0.01, 0.0])
+            };
+            vecs.push(v);
+        }
+        let mut writer = SegmentedWriter::open_or_create_ex(&dir, true, 2, true).unwrap();
+        let seg_name = writer.add_documents(&docs).unwrap();
+        drop(writer);
+        let seg_dir = dir.join(&seg_name);
+        write_f16(&seg_dir, 4, &vecs).unwrap();
+        let store = high_performance_search_engine::embeddings::EmbeddingStore::open(&seg_dir).unwrap();
+        let graph = HnswIndex::build(&store).unwrap();
+        graph.save(&seg_dir).unwrap();
+
+        let index = AnyIndex::open(&dir).unwrap();
+        let encoder = Fixed(unit([1.0, 0.0, 0.0, 0.0]));
+        let narrow_scope = index.scope(&|id| id.starts_with("narrow/"));
+        assert_eq!(narrow_scope.matched(), 2);
+
+        // Production default opts (`exact_vectors: false`, `max_per_file: 1`, `symbol_boost: 0.06`).
+        let run = query::run_ranked_scoped(
+            &index,
+            &encoder,
+            "fn_1 shared",
+            5,
+            &SearchOpts::default(),
+            Some(&narrow_scope),
+        )
+        .unwrap();
+        assert_eq!(run.results.len(), 2);
+        assert_eq!(run.results[0].id, "narrow/f1.rs:1-10");
+        let vstats = run.vector_stats.expect("segmented vector stats");
+        assert_eq!(vstats.graph_segments, 0, "narrow scope should bypass HNSW graph");
+        assert_eq!(vstats.exact_segments, 1, "narrow scope should use exact scan");
+        assert_eq!(vstats.distance_computations, 2, "exact scan should only score the 2 in-scope vectors");
+
+        // Same documents in a single-layout index: verify promoted defaults work cleanly
+        // and bounded `semantic_candidates` caps the returned semantic pool (no usize::MAX blowup).
+        let sdir = temp_dir("hybrid-single-defaults");
+        let sidx = build_index(&docs, true, 128, ReorderStrategy::None);
+        storage::save_index(&sidx, &sdir).unwrap();
+        write_f16(&sdir, 4, &vecs).unwrap();
+        let any_single = AnyIndex::open(&sdir).unwrap();
+        let mut single_opts = SearchOpts::default();
+        single_opts.semantic_candidates = 4;
+        // Unscoped query with no BM25 match: bounded pool of 4 must cap results to <= 4 even when top_k=2.
+        let srun = query::run_ranked_with(&any_single, &encoder, "nonexistent_term_xyz", 2, &single_opts).unwrap();
+        assert_eq!(srun.results.len(), 2);
+        assert_eq!(srun.results[0].id, "narrow/f1.rs:1-10");
+        // Verify single-index scoped matches segmented scoped under production defaults.
+        let sscope = any_single.scope(&|id| id.starts_with("narrow/"));
+        let srun_scoped = query::run_ranked_scoped(
+            &any_single,
+            &encoder,
+            "fn_1 shared",
+            5,
+            &SearchOpts::default(),
+            Some(&sscope),
+        )
+        .unwrap();
+        let seg_ids: Vec<&str> = run.results.iter().map(|r| r.id.as_str()).collect();
+        let sng_ids: Vec<&str> = srun_scoped.results.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(sng_ids, seg_ids);
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&sdir).ok();
     }
 }

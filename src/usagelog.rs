@@ -18,6 +18,15 @@ use serde::Serialize;
 pub const LOG_FILE: &str = "usage.jsonl";
 
 #[derive(Serialize)]
+pub struct HitScore {
+    pub score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<f32>,
+}
+
+#[derive(Serialize)]
 pub struct UsageEvent<'a> {
     /// Unix time, seconds.
     pub ts: u64,
@@ -33,9 +42,24 @@ pub struct UsageEvent<'a> {
     pub top_k: usize,
     pub path_glob: Option<&'a str>,
     pub n_hits: usize,
+    /// Retrieval latency in ms (measured after `ensure_fresh`; end-to-end MCP
+    /// wall time is `took_ms + ensure_fresh_ms.unwrap_or(0.0)`).
     pub took_ms: f64,
     /// Ids (`path:start-end`) of the returned hits, in rank order.
     pub hits: Vec<String>,
+    /// Per-hit scores (`score`, optional `bm25`/`semantic` components) aligned
+    /// with `hits`, enabling offline fusion tuning from real usage logs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_scores: Option<Vec<HitScore>>,
+    /// Number of in-scope live documents when `path_glob` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_matched: Option<usize>,
+    /// Whether the semantic query vector came from memory or disk cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_cache_hit: Option<bool>,
+    /// Wall time spent in pre-search freshness check (`ensure_fresh`), ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ensure_fresh_ms: Option<f64>,
 }
 
 /// Which agent is driving us, when it announces itself in the environment.

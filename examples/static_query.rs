@@ -19,7 +19,7 @@ mod experiment {
         embeddings::{self, CODERANK_DIM},
         indexer::{self, InputDoc},
         postings::DEFAULT_BLOCK_SIZE,
-        query::{self, FusionArg, PqMode, QueryEncoder, RankMode, SearchOpts},
+        query::{self, PqMode, QueryEncoder, RankMode, SearchOpts},
         reorder::ReorderStrategy,
         searcher::AnyIndex,
         static_query::{GrowingQueryEncoder, StaticQueryEncoder, WordTable, SCHEMA},
@@ -125,14 +125,8 @@ mod experiment {
                 };
                 let opts = SearchOpts {
                     mode,
-                    semantic_candidates: 200,
-                    fusion: FusionArg::Weighted,
-                    alpha: 0.15,
-                    rrf_k: 60.0,
-                    nprobe: 0,
                     pq: PqMode::Off,
-                    ann_ef: 128,
-                    exact_vectors: false,
+                    ..SearchOpts::default()
                 };
                 let (run, backend, coverage) = match approximate {
                     Ok(a) => (
@@ -375,14 +369,9 @@ mod experiment {
                     for mode in [RankMode::Semantic, RankMode::Hybrid] {
                         let opts = SearchOpts {
                             mode,
-                            semantic_candidates: 200,
-                            fusion: FusionArg::Weighted,
-                            alpha: 0.15,
-                            rrf_k: 60.0,
-                            nprobe: 0,
                             pq: PqMode::Off,
-                            ann_ef: 128,
                             exact_vectors: true,
+                            ..SearchOpts::default()
                         };
                         let run = query::run_ranked_with(&disk, &Fixed(vector), query, 20, &opts)?;
                         let key = match (name, mode) {
@@ -400,20 +389,17 @@ mod experiment {
                 // pools that external rerankers (scripts/bench_rerank.py) reorder.
                 let opts = |mode| SearchOpts {
                     mode,
-                    semantic_candidates: 200,
-                    fusion: FusionArg::Weighted,
-                    alpha: 0.15,
-                    rrf_k: 60.0,
-                    nprobe: 0,
                     pq: PqMode::Off,
-                    ann_ef: 128,
                     exact_vectors: true,
+                    ..SearchOpts::default()
                 };
                 let run = query::run_ranked_with(&disk, &Fixed(&full), query, 20, &opts(RankMode::Rerank))?;
                 variants.insert("rerank_full", serde_json::json!({"hits":run.results.iter().map(|r| &r.id).collect::<Vec<_>>(),"total_ms":run.total_ms+full_ms,"encode_ms":full_ms}));
-                let run = query::run_ranked_with(&disk, &Fixed(&full), query, 50, &opts(RankMode::Hybrid))?;
+                let hybrid = query::run_ranked_with(&disk, &Fixed(&full), query, 50, &opts(RankMode::Hybrid))?;
+                let semantic = query::run_ranked_with(&disk, &Fixed(&full), query, 50, &opts(RankMode::Semantic))?;
                 let pools = serde_json::json!({
-                    "hybrid_full": run.results.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    "hybrid_full": hybrid.results.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    "semantic_full": semantic.results.iter().map(|r| &r.id).collect::<Vec<_>>(),
                     "bm25": disk.search(query, 50).results.iter().map(|r| &r.id).collect::<Vec<_>>(),
                 });
                 let (coverage, cosine, error) = match &approx {

@@ -9,7 +9,7 @@ fn main() {
 fn main() -> anyhow::Result<()> {
     use high_performance_search_engine::{
         embedder::Embedder,
-        query::{run_ranked_with, FusionArg, PqMode, RankMode, SearchOpts},
+        query::{run_ranked_with, PqMode, SearchOpts},
         searcher::AnyIndex,
     };
     use std::{path::Path, time::Instant};
@@ -23,15 +23,8 @@ fn main() -> anyhow::Result<()> {
     let encoder_load_ms = t.elapsed().as_secs_f64() * 1000.0;
     let queries = std::fs::read_to_string(&args[1])?;
     let opts = SearchOpts {
-        mode: RankMode::Hybrid,
-        semantic_candidates: 200,
-        fusion: FusionArg::Weighted,
-        alpha: 0.15,
-        rrf_k: 60.0,
-        nprobe: 0,
         pq: PqMode::Off,
-        ann_ef: 128,
-        exact_vectors: false,
+        ..SearchOpts::default()
     };
     let t = Instant::now();
     // Warm both short and maximum-length shapes plus index validation using
