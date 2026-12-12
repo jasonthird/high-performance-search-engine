@@ -54,7 +54,7 @@ def variants(q):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--results', type=Path, default=Path('target/rerank-bench'))
-    parser.add_argument('--queries', type=Path, default=Path('benchmarks/gemma/queries.jsonl'))
+    parser.add_argument('--queries', type=Path, default=Path('benchmarks/oss-issues/queries.jsonl'))
     parser.add_argument('--out', type=Path, default=Path('benchmarks/rerank'))
     args = parser.parse_args()
     labels = {r['id']: r for line in args.queries.read_text().splitlines() if (r := json.loads(line))}

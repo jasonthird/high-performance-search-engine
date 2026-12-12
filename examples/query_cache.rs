@@ -13,7 +13,7 @@ fn main() -> anyhow::Result<()> {
     use std::{collections::BTreeMap, io::BufRead, path::PathBuf, time::Instant};
     #[derive(Parser)]
     struct Args {
-        #[arg(long, default_value = "benchmarks/gemma/queries.jsonl")]
+        #[arg(long, default_value = "benchmarks/oss-issues/queries.jsonl")]
         queries: PathBuf,
         #[arg(long)]
         out: PathBuf,

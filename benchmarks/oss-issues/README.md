@@ -145,7 +145,7 @@ HIPS_MODEL_OFFLINE=1 HIPS_ENCODER=ggml HPS_EMBED_DEVICE=metal \
   --grow --out target/growing-query-bench-buffered
 
 python3 scripts/report_static_query.py \
-  --results target/growing-query-bench-buffered --out benchmarks/gemma/growing-results
+  --results target/growing-query-bench-buffered --out benchmarks/oss-issues/growing-results
 ```
 
 The word cache starts empty and grows in benchmark query order, without labels.

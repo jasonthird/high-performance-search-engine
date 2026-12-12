@@ -13,7 +13,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
-    parser.add_argument('--out', type=Path, default=Path('benchmarks/gemma/queries.jsonl'))
+    parser.add_argument('--out', type=Path, default=Path('benchmarks/oss-issues/queries.jsonl'))
     args = parser.parse_args()
     source = args.source.resolve()
     spec = importlib.util.spec_from_file_location('gemma_eval', source/'scripts/eval_search.py')

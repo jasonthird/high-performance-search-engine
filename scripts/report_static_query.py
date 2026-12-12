@@ -11,9 +11,9 @@ import statistics
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--results', type=Path, required=True)
-    parser.add_argument('--queries', type=Path, default=Path('benchmarks/gemma/queries.jsonl'))
+    parser.add_argument('--queries', type=Path, default=Path('benchmarks/oss-issues/queries.jsonl'))
     parser.add_argument('--words', type=Path, default=Path('data/static-query/words-768.json'))
-    parser.add_argument('--out', type=Path, default=Path('benchmarks/gemma/results'))
+    parser.add_argument('--out', type=Path, default=Path('benchmarks/oss-issues/results'))
     args = parser.parse_args()
     report = json.loads((args.results / 'report.json').read_text())
     if report['completed_tasks'] != report['requested_tasks']:

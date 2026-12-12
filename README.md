@@ -749,13 +749,13 @@ The worker uses a bounded queue; if it is full, that disk save is skipped while
 the memory entry remains usable. Normal shutdown flushes client output before
 draining queued writes. Library callers can use `flush_query_cache_writes()`
 at shutdown when they need to wait for pending persistence.
-See the [full-query cache validation](benchmarks/gemma/query-cache-async-results.md).
+See the [full-query cache validation](benchmarks/oss-issues/query-cache-async-results.md).
 
 To index a real source tree, use `index-repo` (below) rather than
 `scripts/code_to_jsonl.py` — the script is kept only for reproducing the
 eval corpus, and its ids carry no line numbers.
 
-An experimental [static query encoder](benchmarks/gemma/README.md) replaces
+An experimental [static query encoder](benchmarks/oss-issues/README.md) replaces
 query inference with a JSON lookup of standalone 768-dimensional word
 vectors, while searching the existing CodeRankEmbed document embeddings.
 The `static_query` example builds the table, searches existing indexes, and

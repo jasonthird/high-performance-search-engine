@@ -88,7 +88,7 @@ def summarize(raw, labels):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshots', type=Path, required=True)
-    parser.add_argument('--queries', type=Path, default=Path('benchmarks/gemma/queries.jsonl'))
+    parser.add_argument('--queries', type=Path, default=Path('benchmarks/oss-issues/queries.jsonl'))
     parser.add_argument('--words', type=Path, required=True)
     parser.add_argument('--binary', type=Path, default=Path('target/release/examples/static_query'))
     parser.add_argument('--out', type=Path, default=Path('target/static-query-bench'))
