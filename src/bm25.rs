@@ -20,10 +20,42 @@ pub fn idf(num_docs: usize, df: usize) -> f32 {
 }
 
 /// BM25 contribution of a single term occurrence profile within one document.
+///
+/// Contract: `idf` is finite and non-negative, `avg_doc_len` is finite and
+/// strictly positive. Degenerate inputs (`tf == 0`, non-positive/non-finite
+/// `idf` or `avg_doc_len`) return `0.0` instead of `NaN`/`inf`.
+///
+/// Written with `tf` and `doc_len` each appearing once in `f64` (`1 + norm / tf`)
+/// so every IEEE-754 step is monotone: `tf1 <= tf2` and `doc_len1 >= doc_len2`
+/// provably imply `term_contribution(..., tf1, doc_len1, ...) <= term_contribution(..., tf2, doc_len2, ...)`,
+/// eliminating `f32` rounding inversions where a lower `tf` could otherwise
+/// exceed the `max_tf` block/list upper bound.
 pub fn term_contribution(idf: f32, tf: u32, doc_len: u32, avg_doc_len: f32) -> f32 {
-    let tf = tf as f32;
-    let norm = K1 * (1.0 - B + B * doc_len as f32 / avg_doc_len);
-    idf * (tf * (K1 + 1.0)) / (tf + norm)
+    if tf == 0 || !idf.is_finite() || idf <= 0.0 || !avg_doc_len.is_finite() || avg_doc_len <= 0.0 {
+        return 0.0;
+    }
+    let idf = idf as f64;
+    let tf = tf as f64;
+    let k1 = K1 as f64;
+    let b = B as f64;
+    let norm = k1 * (1.0 - b + b * doc_len as f64 / avg_doc_len as f64);
+    (idf * (k1 + 1.0) / (1.0 + norm / tf)) as f32
+}
+
+/// Safe `f32` upper bound on [`term_contribution`] for any posting with
+/// `tf <= max_tf` and `doc_len >= min_doc_len`.
+pub fn term_contribution_upper_bound(
+    idf: f32,
+    max_tf: u32,
+    min_doc_len: u32,
+    avg_doc_len: f32,
+) -> f32 {
+    let raw = term_contribution(idf, max_tf, min_doc_len, avg_doc_len);
+    if raw.is_finite() && raw > 0.0 {
+        raw.next_up()
+    } else {
+        raw
+    }
 }
 
 #[cfg(test)]
@@ -82,5 +114,28 @@ mod tests {
         let short = term_contribution(1.5, 2, 50, 100.0);
         let long = term_contribution(1.5, 2, 400, 100.0);
         assert!(short > long);
+    }
+
+    #[test]
+    fn term_contribution_is_monotone_at_high_tf() {
+        // High-tf sweep covering adversarial pairs (including 3733/3734 under
+        // K1=1.2, B=0.75 and 3321/3322 under K1=0.9, B=0.4) that could invert
+        // in naive f32 `tf*(k1+1)/(tf+norm)`.
+        let idf_val = idf(2, 2);
+        let mut prev = 0.0f32;
+        for tf in [
+            1u32, 10, 100, 1000, 3321, 3322, 3733, 3734, 5000, 100_000, u32::MAX,
+        ] {
+            let cur = term_contribution(idf_val, tf, 5000, 5000.0);
+            assert!(cur >= prev, "tf={tf}: cur={cur} < prev={prev}");
+            let bound = term_contribution_upper_bound(idf_val, tf, 5000, 5000.0);
+            assert!(bound >= cur, "tf={tf}: bound={bound} < cur={cur}");
+            prev = cur;
+        }
+        // Degenerate inputs never return NaN/inf.
+        assert_eq!(term_contribution(idf_val, 0, 0, 0.0), 0.0);
+        assert_eq!(term_contribution(idf_val, 5, 0, 0.0), 0.0);
+        assert_eq!(term_contribution(0.0, 5, 10, 10.0), 0.0);
+        assert_eq!(term_contribution_upper_bound(idf_val, 5, 0, f32::NAN), 0.0);
     }
 }

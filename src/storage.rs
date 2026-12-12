@@ -24,8 +24,9 @@
 //! halves dictionary bytes.
 //!
 //! Everything derivable is precomputed at *write* time (region offsets,
-//! block rows, per-term max scores) and idf — one `ln` — is computed per
-//! query term, so loading does no work at all.
+//! block rows, per-term and per-block `(max_tf, min_len)` impact pairs) while
+//! BM25 idf and score bounds are computed dynamically at query time, so
+//! loading does no work at all.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -426,6 +427,10 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
     let remove_stopwords = flags & 1 != 0;
     let code_mode = flags & 2 != 0;
     let avg_doc_len = f32::from_bits(u64_at(48) as u32);
+    anyhow::ensure!(
+        avg_doc_len.is_finite() && avg_doc_len >= 0.0,
+        "corrupt index: invalid avg_doc_len ({avg_doc_len})"
+    );
     let mut sections = [(0u64, 0u64); NUM_SECTIONS];
     for (i, s) in sections.iter_mut().enumerate() {
         *s = (u64_at(56 + i * 16), u64_at(64 + i * 16));

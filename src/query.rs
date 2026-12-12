@@ -448,6 +448,7 @@ pub fn diversify_by_file(results: Vec<RankedHit>, max_per_file: usize, top_k: us
 /// Exact `top_k`-th highest post-processed score among `max_per_file`-capped
 /// slots currently materialized in `results`, or `None` if fewer than `top_k`
 /// capped slots exist (or any score is non-finite).
+#[cfg(feature = "semantic")]
 fn compute_capped_kth_score(
     results: &[RankedHit],
     max_per_file: usize,

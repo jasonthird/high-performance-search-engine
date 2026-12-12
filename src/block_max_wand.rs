@@ -341,7 +341,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
     loop {
         // Cursors ordered by current doc_id; exhausted cursors sort last.
         cursors.sort_unstable_by_key(Cursor::doc_id);
-        let threshold = top_k.threshold();
+        let threshold = top_k.threshold() as f64;
 
         // --- WAND pivot selection -------------------------------------
         // Find the first prefix of cursors whose summed term upper bounds
@@ -350,12 +350,12 @@ pub fn search<I: SearchableIndex + ?Sized>(
         // before the pivot doc matches only a prefix of cursors whose total
         // upper bound is <= threshold.
         let mut pivot = None;
-        let mut acc = 0.0f32;
+        let mut acc = 0.0f64;
         for (i, cursor) in cursors.iter().enumerate() {
             if cursor.is_exhausted() {
                 break;
             }
-            acc += cursor.list_max_score();
+            acc += cursor.list_max_score() as f64;
             if acc > threshold {
                 pivot = Some(i);
                 break;
@@ -398,11 +398,11 @@ pub fn search<I: SearchableIndex + ?Sized>(
         // per-list max used for pivoting. Also track the nearest block
         // boundary, which tells us how far we may safely jump if the bound
         // fails.
-        let mut block_bound = 0.0f32;
+        let mut block_bound = 0.0f64;
         let mut min_block_boundary = u32::MAX;
         for cursor in &cursors[..=p] {
             if let Some((block_max, boundary)) = cursor.shallow_block_for(pivot_doc) {
-                block_bound += block_max;
+                block_bound += block_max as f64;
                 min_block_boundary = min_block_boundary.min(boundary);
             }
         }
@@ -410,9 +410,9 @@ pub fn search<I: SearchableIndex + ?Sized>(
         if block_bound > threshold {
             if cursors[0].doc_id() == pivot_doc {
                 // All cursors up to the pivot are aligned on pivot_doc:
-                // score it exactly with BM25.
+                // score it exactly with BM25 in f64 to match pruning bounds.
                 let doc_len = index.doc_len(pivot_doc);
-                let mut score = 0.0f32;
+                let mut score = 0.0f64;
                 for cursor in &mut cursors {
                     if cursor.doc_id() == pivot_doc {
                         score += bm25::term_contribution(
@@ -420,13 +420,13 @@ pub fn search<I: SearchableIndex + ?Sized>(
                             cursor.current_tf(),
                             doc_len,
                             avg_doc_len,
-                        );
+                        ) as f64;
                         cursor.next(&mut stats);
                     }
                 }
                 stats.num_docs_scored += 1;
                 if !index.is_deleted(pivot_doc) {
-                    top_k.insert(pivot_doc, score);
+                    top_k.insert(pivot_doc, score as f32);
                 }
             } else {
                 // Not aligned yet: move ONE lagging cursor up to the pivot —
@@ -518,5 +518,179 @@ mod tests {
         let mut top_k = TopK::new(0);
         assert!(!top_k.insert(0, 10.0));
         assert!(top_k.into_sorted_hits().is_empty());
+    }
+
+    #[test]
+    fn high_tf_disk_fixture_top1_matches_exhaustive_scorer() {
+        use crate::indexer::{IndexBuilder, InputDoc, SearchableIndex};
+        use crate::reorder::ReorderStrategy;
+        use crate::storage;
+
+        // Construct two 5,000-token documents with target term frequencies
+        // 3,733 and 3,734 (an adversarial pair that inverted under naive f32
+        // scoring with K1=1.2, B=0.75) in both doc-id orders.
+        let make_body = |target_tf: usize| -> String {
+            let mut parts = Vec::with_capacity(5000);
+            parts.resize(target_tf, "needle");
+            parts.resize(5000, "filler");
+            parts.join(" ")
+        };
+        for reverse in [false, true] {
+            let mut builder = IndexBuilder::new(false, 1, 128, ReorderStrategy::None);
+            let docs = if reverse {
+                vec![
+                    InputDoc {
+                        id: "high_tf".into(),
+                        title: String::new(),
+                        body: make_body(3734),
+                    },
+                    InputDoc {
+                        id: "low_tf".into(),
+                        title: String::new(),
+                        body: make_body(3733),
+                    },
+                ]
+            } else {
+                vec![
+                    InputDoc {
+                        id: "low_tf".into(),
+                        title: String::new(),
+                        body: make_body(3733),
+                    },
+                    InputDoc {
+                        id: "high_tf".into(),
+                        title: String::new(),
+                        body: make_body(3734),
+                    },
+                ]
+            };
+            builder.add_documents(&docs);
+            let index = builder.finish();
+            let tmp = tempfile::tempdir().unwrap();
+            storage::save_index(&index, tmp.path()).unwrap();
+            let disk = storage::load_index(tmp.path()).unwrap();
+
+            // Exhaustive reference over every document in the posting list.
+            let postings = disk.term_postings("needle").unwrap();
+            let avg = disk.avg_doc_len();
+            let mut expected: Vec<(u32, f32)> = Vec::new();
+            let mut block_docs = Vec::new();
+            for b in 0..postings.num_blocks() {
+                postings.decode_docs(b, &mut block_docs);
+                for (pos, &doc_id) in block_docs.iter().enumerate() {
+                    let tf = postings.tf_at(b, pos);
+                    let score = bm25::term_contribution(
+                        postings.idf,
+                        tf,
+                        disk.doc_len(doc_id),
+                        avg,
+                    );
+                    expected.push((doc_id, score));
+                }
+            }
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+            let terms = vec!["needle".to_string()];
+            let (bmw_hits, _) = search(&disk, &terms, 1);
+            let (ms_hits, _) = crate::maxscore::search(&disk, &terms, 1);
+            assert_eq!(bmw_hits.len(), 1);
+            assert_eq!(ms_hits.len(), 1);
+            assert_eq!(bmw_hits[0].doc_id, expected[0].0);
+            assert_eq!(ms_hits[0].doc_id, expected[0].0);
+            assert_eq!(disk.doc_summary(bmw_hits[0].doc_id).id, "high_tf");
+            assert_eq!(disk.doc_summary(ms_hits[0].doc_id).id, "high_tf");
+            assert_eq!(bmw_hits[0].score, expected[0].1);
+            assert_eq!(ms_hits[0].score, expected[0].1);
+        }
+    }
+
+    #[test]
+    fn maxscore_five_term_deferred_probes_match_exhaustive() {
+        use crate::indexer::{IndexBuilder, InputDoc, SearchableIndex};
+        use crate::reorder::ReorderStrategy;
+        use crate::storage;
+
+        // Build a corpus where 5 query terms have ascending IDF/bounds so
+        // MaxScore marks the first 4 terms non-essential once `incumbent` is
+        // scored on the rare essential term `rare5`, then must probe the 4
+        // deferred lists on `winner` without prematurely pruning it.
+        let mut docs = Vec::new();
+        // 14 background docs: 10 contain `t1..t4` (so df=11/16, idf≈0.39 and
+        // cum[3] < incumbent's score -> all 4 become non-essential once
+        // `incumbent` is scored), plus 4 pad docs so `rare5` stays rare.
+        for i in 0..14 {
+            let body = if i < 10 {
+                "t1 t2 t3 t4 pad pad pad pad pad"
+            } else {
+                "pad pad pad pad pad pad pad pad pad"
+            };
+            docs.push(InputDoc {
+                id: format!("bg_{i}"),
+                title: String::new(),
+                body: body.into(),
+            });
+        }
+        // `incumbent` appears before `winner`, setting a threshold above
+        // `cum[3]` using only `rare5` so MaxScore marks `t1..t4` non-essential.
+        docs.push(InputDoc {
+            id: "incumbent".into(),
+            title: String::new(),
+            body: "rare5 rare5 pad pad pad pad pad pad pad".into(),
+        });
+        // `winner` loses on essential `rare5` alone (tf=1 vs tf=2) and only
+        // beats `incumbent` after MaxScore probes the 4 deferred lists `t1..t4`.
+        docs.push(InputDoc {
+            id: "winner".into(),
+            title: String::new(),
+            body: "rare5 t1 t1 t2 t2 t3 t3 t4 t4".into(),
+        });
+
+        let mut builder = IndexBuilder::new(false, 1, 16, ReorderStrategy::None);
+        builder.add_documents(&docs);
+        let index = builder.finish();
+        let tmp = tempfile::tempdir().unwrap();
+        storage::save_index(&index, tmp.path()).unwrap();
+        let disk = storage::load_index(tmp.path()).unwrap();
+
+        let terms: Vec<String> = ["t1", "t2", "t3", "t4", "rare5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Exhaustive f64-accumulated reference over all documents.
+        let avg = disk.avg_doc_len();
+        let mut scores: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        let mut block_docs = Vec::new();
+        for term in &terms {
+            let postings = disk.term_postings(term).unwrap();
+            for b in 0..postings.num_blocks() {
+                postings.decode_docs(b, &mut block_docs);
+                for (pos, &doc_id) in block_docs.iter().enumerate() {
+                    let tf = postings.tf_at(b, pos);
+                    let contrib = bm25::term_contribution(
+                        postings.idf,
+                        tf,
+                        disk.doc_len(doc_id),
+                        avg,
+                    ) as f64;
+                    *scores.entry(doc_id).or_insert(0.0) += contrib;
+                }
+            }
+        }
+        let mut expected: Vec<(u32, f32)> = scores
+            .into_iter()
+            .map(|(doc_id, s)| (doc_id, s as f32))
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        assert_eq!(disk.doc_summary(expected[0].0).id, "winner");
+
+        let (bmw_hits, _) = search(&disk, &terms, 1);
+        let (ms_hits, _) = crate::maxscore::search(&disk, &terms, 1);
+        assert_eq!(bmw_hits.len(), 1);
+        assert_eq!(ms_hits.len(), 1);
+        assert_eq!(bmw_hits[0].doc_id, expected[0].0);
+        assert_eq!(ms_hits[0].doc_id, expected[0].0);
+        assert_eq!(bmw_hits[0].score, expected[0].1);
+        assert_eq!(ms_hits[0].score, expected[0].1);
     }
 }

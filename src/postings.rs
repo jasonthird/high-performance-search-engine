@@ -120,7 +120,7 @@ impl TermPostings<'_> {
     /// Safe upper bound on this term's contribution anywhere in the list,
     /// computed from the term impact pair under the query's stats.
     pub fn list_bound(&self) -> f32 {
-        crate::bm25::term_contribution(
+        crate::bm25::term_contribution_upper_bound(
             self.idf,
             self.term_max_tf,
             self.term_min_len,
@@ -130,7 +130,7 @@ impl TermPostings<'_> {
 
     /// Safe upper bound on this term's contribution within block `b`.
     pub fn block_bound(&self, b: usize) -> f32 {
-        crate::bm25::term_contribution(
+        crate::bm25::term_contribution_upper_bound(
             self.idf,
             self.block_max_tfs[b],
             self.block_min_lens[b],
