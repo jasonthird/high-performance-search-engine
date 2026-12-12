@@ -116,6 +116,13 @@ pub struct SearchOpts {
     /// `CONTRIBUTING*`, `LICENSE*`, `.github/*_TEMPLATE*`) unless the query
     /// explicitly mentions them.
     pub demote_boilerplate: bool,
+    /// Demote non-English localized documentation mirrors (`docs/<lang>/`,
+    /// `README.<lang>.md`, etc.) on ASCII queries that do not ask for i18n/translations.
+    pub demote_localized_docs: bool,
+    /// Strip GitHub issue/PR template boilerplate (`<!-- ... -->`, markdown
+    /// checklists, screenshot asset URLs) from long queries (>= 180 chars)
+    /// before BM25 and query encoding.
+    pub clean_query_boilerplate: bool,
     /// Multi-chunk file corroboration boost (`0.0` = disabled): when
     /// `max_per_file == 1`, adds `second_chunk_boost * second_best_score` to
     /// the winning chunk of files with >= 2 high-scoring chunks in the pool.
@@ -343,16 +350,45 @@ pub fn apply_path_boost(query: &str, results: &mut [RankedHit], boost: f32) {
     }
 }
 
+#[inline]
+fn contains_ascii_bounded(hay_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() || !needle_low.is_ascii() || hay_low.len() < needle_low.len() {
+        return false;
+    }
+    let bytes = hay_low.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = hay_low[start..].find(needle_low) {
+        let pos = start + rel;
+        let end = pos + needle_low.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        // `needle_low` is pure ASCII, so `pos + 1` is on a char boundary.
+        start = pos + 1;
+    }
+    false
+}
+
 fn query_wants_meta(query: &str) -> bool {
     let q_low = query.to_ascii_lowercase();
-    q_low.contains("changelog")
-        || q_low.contains("release note")
-        || q_low.contains("history")
-        || q_low.contains("contributing")
-        || q_low.contains("license")
-        || q_low.contains("code of conduct")
-        || q_low.contains("issue_template")
-        || q_low.contains("pull_request_template")
+    if q_low.contains("release note") || q_low.contains("code of conduct") {
+        return true;
+    }
+    if contains_ascii_bounded(&q_low, "issue_template")
+        || contains_ascii_bounded(&q_low, "pull_request_template")
+    {
+        return true;
+    }
+    q_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "changelog" | "contributing" | "license" | "licenses" | "history"
+            )
+        })
 }
 
 #[inline]
@@ -362,6 +398,811 @@ fn starts_with_ignore_ascii_case(hay: &str, prefix: &str) -> bool {
             .as_bytes()
             .get(..prefix.len())
             .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Token-bounded i18n/localization intent words and non-English language names.
+/// Strictly sorted for binary search.
+#[cfg(any(feature = "semantic", test))]
+const I18N_INTENT_TOKENS: &[&str] = &[
+    "afrikaans",
+    "albanian",
+    "amharic",
+    "arabic",
+    "armenian",
+    "azerbaijani",
+    "basque",
+    "bengali",
+    "bosnian",
+    "bulgarian",
+    "cantonese",
+    "catalan",
+    "chinese",
+    "croatian",
+    "czech",
+    "danish",
+    "dutch",
+    "esperanto",
+    "estonian",
+    "farsi",
+    "finnish",
+    "french",
+    "galician",
+    "georgian",
+    "german",
+    "greek",
+    "gujarati",
+    "hebrew",
+    "hindi",
+    "hungarian",
+    "i18n",
+    "icelandic",
+    "indonesian",
+    "italian",
+    "japanese",
+    "kannada",
+    "kazakh",
+    "khmer",
+    "korean",
+    "l10n",
+    "latvian",
+    "lithuanian",
+    "locale",
+    "locales",
+    "localisation",
+    "localise",
+    "localised",
+    "localising",
+    "localization",
+    "localizations",
+    "localize",
+    "localized",
+    "localizing",
+    "macedonian",
+    "malay",
+    "malayalam",
+    "mandarin",
+    "marathi",
+    "mongolian",
+    "multilingual",
+    "nepali",
+    "norwegian",
+    "persian",
+    "polish",
+    "portuguese",
+    "punjabi",
+    "romanian",
+    "russian",
+    "serbian",
+    "sinhala",
+    "slovak",
+    "slovenian",
+    "spanish",
+    "swahili",
+    "swedish",
+    "tagalog",
+    "tamil",
+    "telugu",
+    "thai",
+    "translate",
+    "translated",
+    "translating",
+    "translation",
+    "translations",
+    "translator",
+    "turkish",
+    "ukrainian",
+    "urdu",
+    "uzbek",
+    "vietnamese",
+    "welsh",
+    "yiddish",
+    "zulu",
+];
+
+#[cfg(any(feature = "semantic", test))]
+fn query_wants_i18n(q_low: &str) -> bool {
+    q_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && I18N_INTENT_TOKENS.binary_search(&tok).is_ok())
+}
+
+/// Common non-English BCP-47 primary language codes (ISO-639-1) used for
+/// translated doc trees, excluding codes that collide with common English or
+/// technical directory names (e.g. `io`, `os`, `be`, `or`, `as`, `to`, `is`,
+/// `so`, `my`, `co`). Strictly sorted for binary search.
+#[cfg(any(feature = "semantic", test))]
+const NON_ENGLISH_LANG_CODES: &[&str] = &[
+    "af", "am", "ar", "az", "bg", "bn", "bs", "ca", "cs", "cy", "da", "de", "el", "eo", "es",
+    "et", "eu", "fa", "fi", "fo", "fr", "ga", "gd", "gl", "gu", "ha", "he", "hi", "hr", "hu",
+    "hy", "id", "it", "ja", "jv", "ka", "kk", "km", "kn", "ko", "ku", "ky", "lb", "lo", "lt",
+    "lv", "mk", "ml", "mn", "mr", "ms", "mt", "nb", "ne", "nl", "nn", "no", "pa", "pl", "ps",
+    "pt", "ro", "ru", "si", "sk", "sl", "sq", "sr", "sv", "sw", "ta", "te", "tg", "th", "tk",
+    "tl", "tr", "ug", "uk", "ur", "uz", "vi", "yi", "yo", "zh", "zu",
+];
+
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn is_non_english_lang_tag(tag: &str) -> bool {
+    if tag.len() < 2 || tag.len() > 15 || !tag.is_ascii() {
+        return false;
+    }
+    let mut parts = tag.split(['-', '_']);
+    let primary = match parts.next() {
+        Some(p) if p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()) => p,
+        _ => return false,
+    };
+    let mut subtag_count = 0usize;
+    for sub in parts {
+        subtag_count += 1;
+        if subtag_count > 2
+            || sub.is_empty()
+            || sub.len() > 8
+            || !sub.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+    }
+    let low = [
+        primary.as_bytes()[0].to_ascii_lowercase(),
+        primary.as_bytes()[1].to_ascii_lowercase(),
+    ];
+    let key = std::str::from_utf8(&low).unwrap_or("");
+    NON_ENGLISH_LANG_CODES.binary_search(&key).is_ok()
+}
+
+/// Specific localized target cues for a path: the directory prefix + relative
+/// path from the doc dir (`docs/ja` and `docs/ja/guide.md`) and/or a localized
+/// filename (`README.fr.md`). Both may be present simultaneously (e.g.
+/// `docs/ja/README.fr.md`).
+#[cfg(any(feature = "semantic", test))]
+struct LocalizedMatch<'a> {
+    /// `(dir_prefix, path_from_dir)`, e.g. `("docs/ja", "docs/ja/guide.md")`.
+    dir: Option<(&'a str, &'a str)>,
+    /// Localized filename itself when `fname` carries a non-English lang tag.
+    file: Option<&'a str>,
+}
+
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn localized_doc_match(path: &str) -> Option<LocalizedMatch<'_>> {
+    let mut dir = None;
+    let mut prev_doc_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for seg in path.split('/') {
+        let seg_start = offset;
+        let seg_end = seg_start + seg.len();
+        offset = seg_end + 1;
+        if let Some(dir_start) = prev_doc_start {
+            if is_non_english_lang_tag(seg) {
+                dir = Some((&path[dir_start..seg_end], &path[dir_start..]));
+                break;
+            }
+        }
+        prev_doc_start = if seg.eq_ignore_ascii_case("docs")
+            || seg.eq_ignore_ascii_case("doc")
+            || seg.eq_ignore_ascii_case("i18n")
+            || seg.eq_ignore_ascii_case("locale")
+            || seg.eq_ignore_ascii_case("locales")
+        {
+            Some(seg_start)
+        } else {
+            None
+        };
+    }
+    let mut file = None;
+    let fname = path.rsplit('/').next().unwrap_or(path);
+    if let Some((stem_and_lang, ext)) = fname.rsplit_once('.') {
+        if ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("rst")
+            || ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("adoc")
+        {
+            if let Some((stem, lang)) = stem_and_lang.rsplit_once('.') {
+                let is_doc_stem = stem.eq_ignore_ascii_case("readme")
+                    || stem.eq_ignore_ascii_case("contributing")
+                    || stem.eq_ignore_ascii_case("changelog")
+                    || stem.eq_ignore_ascii_case("faq")
+                    || stem.eq_ignore_ascii_case("license")
+                    || stem.eq_ignore_ascii_case("code_of_conduct");
+                if is_doc_stem && is_non_english_lang_tag(lang) {
+                    file = Some(fname);
+                }
+            }
+        }
+    }
+    if dir.is_some() || file.is_some() {
+        Some(LocalizedMatch { dir, file })
+    } else {
+        None
+    }
+}
+
+/// True for translated documentation mirrors (`docs/<lang>/...`, `i18n/<lang>/...`,
+/// `README.<lang>.md`) where `<lang>` is a non-English language code.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_localized_doc_path(path: &str) -> bool {
+    localized_doc_match(path).is_some()
+}
+
+/// True for characters that may precede a path/filename token in prose/markdown.
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn is_path_left_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | '[' | '{' | '<' | ',' | ';' | ':' | '\'' | '"' | '`' | '/'
+        )
+}
+
+/// True for characters that may follow a path/filename token in prose/markdown
+/// (excludes opening brackets `(`, `[`, `{`, `<` so paths like `docs/ja/[guide].md`
+/// are not misread as standalone `docs/ja/` directory references).
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn is_path_right_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, ')' | ']' | '}' | '>' | ',' | ';' | ':' | '\'' | '"' | '`')
+}
+
+/// True when `rest` begins at a valid end-of-path boundary (EOF, right
+/// delimiter, or sentence-ending punctuation like `.` / `!` / `?` followed by
+/// EOF/right delimiter — never `.bak`, `-foo`, `[slug]`, or non-ASCII filename chars).
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn at_path_end_boundary(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if is_path_right_delim(c) => true,
+        Some('.' | '!' | '?') => chars.next().is_none_or(is_path_right_delim),
+        _ => false,
+    }
+}
+
+/// True when `q_low` contains exact ASCII path/filename `needle_low` bounded
+/// on the left by start/[`is_path_left_delim`] and on the right by
+/// [`at_path_end_boundary`].
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn contains_exact_path(q_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() || !needle_low.is_ascii() || q_low.len() < needle_low.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = q_low[start..].find(needle_low) {
+        let pos = start + rel;
+        let end = pos + needle_low.len();
+        let left_ok = q_low[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(is_path_left_delim);
+        if left_ok && at_path_end_boundary(&q_low[end..]) {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// True if `q_low` explicitly references the directory `dir_low` itself
+/// (e.g. `"docs/ja"` or `"docs/ja/"`), NOT a specific file underneath it
+/// (such as `"docs/ja/guide.md"`, `"docs/ja/-guide.md"`, `"docs/ja/[guide].md"`,
+/// or `"docs/ja/概要.md"`).
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn contains_standalone_dir_ref(q_low: &str, dir_low: &str) -> bool {
+    if dir_low.is_empty() || !dir_low.is_ascii() || q_low.len() < dir_low.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = q_low[start..].find(dir_low) {
+        let pos = start + rel;
+        let end = pos + dir_low.len();
+        let left_ok = q_low[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(is_path_left_delim);
+        if left_ok {
+            let after = &q_low[end..];
+            let right_ok = if let Some(after_slash) = after.strip_prefix('/') {
+                at_path_end_boundary(after_slash)
+            } else {
+                at_path_end_boundary(after)
+            };
+            if right_ok {
+                return true;
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// True when the lowercased query explicitly cites this hit's localized
+/// filename (e.g. `README.fr.md`, including inside `docs/ja/README.fr.md`),
+/// its specific localized path (`docs/ja/guide.md`), or the localized directory
+/// itself (`docs/ja` / `docs/ja/`) without naming a different sibling file.
+#[cfg(any(feature = "semantic", test))]
+#[inline]
+fn query_mentions_localized_target(q_low: &str, m: &LocalizedMatch<'_>) -> bool {
+    if let Some(fname) = m.file {
+        if fname.is_ascii() && contains_exact_path(q_low, &fname.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    if let Some((dir_prefix, path_from_dir)) = m.dir {
+        if path_from_dir.is_ascii()
+            && contains_exact_path(q_low, &path_from_dir.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if dir_prefix.is_ascii()
+            && contains_standalone_dir_ref(q_low, &dir_prefix.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn fence_opener(trimmed: &str) -> Option<(u8, usize)> {
+    let bytes = trimmed.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|&&b| b == ch).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks
+    // (avoids mistaking single-line inline code ```` ```foo``` ```` for a fence).
+    if ch == b'`' && bytes[count..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+#[inline]
+fn is_fence_closer(trimmed: &str, ch: u8, min_count: usize) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= min_count && bytes.iter().all(|&b| b == ch)
+}
+
+/// Find the end byte offset (inclusive of closing backticks) of an inline code
+/// span opened at `s[0..ticks]`. Searches within the current paragraph (stopping
+/// at a blank line `\n\n` or `\r\n\r\n`) so multiline inline code spans are
+/// preserved while an unmatched stray backtick never swallows the rest of the text.
+#[inline]
+fn find_inline_code_end(s: &str, ticks: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = ticks;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let next = i + 1;
+            if bytes.get(next) == Some(&b'\n')
+                || (bytes.get(next) == Some(&b'\r') && bytes.get(next + 1) == Some(&b'\n'))
+            {
+                return None;
+            }
+            i += 1;
+        } else if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == ticks {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_unambiguous_checklist_heading(h_low: &str) -> bool {
+    matches!(
+        h_low,
+        "type of changes"
+            | "type of change"
+            | "first check"
+            | "pr checklist"
+            | "pre-flight checklist"
+    )
+}
+
+#[inline]
+fn is_generic_checklist_heading(h_low: &str) -> bool {
+    matches!(h_low, "checklist" | "checks" | "prerequisites")
+}
+
+#[inline]
+fn is_content_template_heading(h_low: &str) -> bool {
+    matches!(
+        h_low,
+        "description"
+            | "describe the bug"
+            | "to reproduce"
+            | "steps to reproduce"
+            | "expected behavior"
+            | "additional context"
+            | "screenshots"
+            | "environment"
+            | "operating system"
+            | "operating system details"
+            | "python version"
+    )
+}
+
+#[inline]
+fn is_checkbox_line(trimmed: &str) -> bool {
+    trimmed.starts_with("- [ ]")
+        || trimmed.starts_with("* [ ]")
+        || trimmed.starts_with("- [x]")
+        || trimmed.starts_with("- [X]")
+        || trimmed.starts_with("* [x]")
+        || trimmed.starts_with("* [X]")
+}
+
+/// True ONLY for GitHub screenshot upload asset URLs, never repository source
+/// links like `https://github.com/org/repo/blob/main/assets/foo.png`:
+/// - `https://user-images.githubusercontent.com/...`
+/// - `https://github.com/user-attachments/assets/<id>`
+/// - `https://github.com/<owner>/<repo>/assets/<numeric-id>/<id>`
+#[inline]
+fn is_github_screenshot_url(tok: &str) -> bool {
+    let t = tok.trim_matches(|c| matches!(c, '(' | ')' | '<' | '>' | ',' | '.'));
+    if t.starts_with("https://user-images.githubusercontent.com/") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("https://github.com/") {
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        let mut parts = rest.split('/');
+        let p0 = parts.next().unwrap_or("");
+        let p1 = parts.next().unwrap_or("");
+        if p0 == "user-attachments" && p1 == "assets" {
+            return parts.next().is_some_and(|id| !id.is_empty()) && parts.next().is_none();
+        }
+        let p2 = parts.next().unwrap_or("");
+        let p3 = parts.next().unwrap_or("");
+        let p4 = parts.next().unwrap_or("");
+        if !p0.is_empty()
+            && !p1.is_empty()
+            && p2 == "assets"
+            && !p3.is_empty()
+            && p3.bytes().all(|b| b.is_ascii_digit())
+            && !p4.is_empty()
+            && parts.next().is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip unambiguous GitHub issue/PR template boilerplate from long queries
+/// (`>= 180` bytes): HTML comments, template-section markdown checklists,
+/// bare template headings, and screenshot image tags / GitHub asset URLs.
+/// Preserves fenced code blocks, inline code spans, user reproduction
+/// checklists, and untouched queries verbatim (`Cow::Borrowed`).
+pub fn strip_query_boilerplate(query: &str) -> std::borrow::Cow<'_, str> {
+    if query.len() < 180 {
+        return std::borrow::Cow::Borrowed(query);
+    }
+
+    // Pass 1: strip `<!-- ... -->` HTML comments outside fenced code blocks
+    // and inline backtick spans (including multiline backtick spans within a
+    // paragraph), preserving exact newlines and untouched text.
+    let mut no_comments = String::with_capacity(query.len());
+    let mut comments_modified = false;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut in_comment = false;
+    let mut pending_comment = String::new();
+    let mut at_line_start = true;
+    let mut cur = query;
+
+    while !cur.is_empty() {
+        if in_comment {
+            if let Some(end) = cur.find("-->") {
+                pending_comment.clear();
+                in_comment = false;
+                comments_modified = true;
+                let after = &cur[end + 3..];
+                if !no_comments.is_empty()
+                    && !no_comments.ends_with(|c: char| c.is_whitespace())
+                    && !after.is_empty()
+                    && !after.starts_with(|c: char| c.is_whitespace())
+                {
+                    no_comments.push(' ');
+                }
+                at_line_start = no_comments.ends_with('\n');
+                cur = after;
+            } else {
+                pending_comment.push_str(cur);
+                cur = "";
+            }
+            continue;
+        }
+        if at_line_start {
+            let line_end = cur.find('\n').map_or(cur.len(), |i| i + 1);
+            let line = &cur[..line_end];
+            let trimmed = line.trim();
+            if let Some((ch, min_count)) = in_fence {
+                no_comments.push_str(line);
+                if is_fence_closer(trimmed, ch, min_count) {
+                    in_fence = None;
+                }
+                cur = &cur[line_end..];
+                at_line_start = true;
+                continue;
+            }
+            if let Some(opener) = fence_opener(trimmed) {
+                in_fence = Some(opener);
+                no_comments.push_str(line);
+                cur = &cur[line_end..];
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        // Scan forward to the next newline, inline backtick, or `<!--`.
+        let bytes = cur.as_bytes();
+        let mut i = 0usize;
+        let mut hit = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    hit = Some((i, 0u8));
+                    break;
+                }
+                b'`' => {
+                    hit = Some((i, 1u8));
+                    break;
+                }
+                b'<' if cur[i..].starts_with("<!--") => {
+                    hit = Some((i, 2u8));
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some((pos, kind)) = hit else {
+            no_comments.push_str(cur);
+            break;
+        };
+        no_comments.push_str(&cur[..pos]);
+        cur = &cur[pos..];
+        match kind {
+            0 => {
+                no_comments.push('\n');
+                cur = &cur[1..];
+                at_line_start = true;
+            }
+            1 => {
+                let ticks = cur.bytes().take_while(|&b| b == b'`').count();
+                if let Some(end) = find_inline_code_end(cur, ticks) {
+                    no_comments.push_str(&cur[..end]);
+                    cur = &cur[end..];
+                    at_line_start = no_comments.ends_with('\n');
+                } else {
+                    no_comments.push_str(&cur[..ticks]);
+                    cur = &cur[ticks..];
+                    at_line_start = false;
+                }
+            }
+            2 => {
+                pending_comment.push_str("<!--");
+                in_comment = true;
+                cur = &cur[4..];
+                at_line_start = false;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if in_comment {
+        // Unclosed comment: keep remaining text intact.
+        no_comments.push_str(&pending_comment);
+    }
+
+    // Check whether the query contains unambiguous GitHub template scaffolding
+    // (HTML comments, explicit PR/issue checklist headings, or content template
+    // headings) so a standalone `## Checklist` with user reproduction steps is
+    // never stripped.
+    let mut has_unambiguous_template_heading = false;
+    {
+        let mut scan_fence: Option<(u8, usize)> = None;
+        for line in no_comments.lines() {
+            let t = line.trim();
+            if let Some((ch, min_count)) = scan_fence {
+                if is_fence_closer(t, ch, min_count) {
+                    scan_fence = None;
+                }
+                continue;
+            }
+            if let Some(opener) = fence_opener(t) {
+                scan_fence = Some(opener);
+                continue;
+            }
+            if t.starts_with('#') {
+                let h = t.trim_start_matches('#').trim().to_ascii_lowercase();
+                if is_unambiguous_checklist_heading(&h) || is_content_template_heading(&h) {
+                    has_unambiguous_template_heading = true;
+                    break;
+                }
+            }
+        }
+    }
+    let has_template_scaffold = comments_modified || has_unambiguous_template_heading;
+
+    // Pass 2: drop bare template headings, template-section checklists, and
+    // markdown image / GitHub screenshot URLs outside code fences and single-
+    // or multi-line inline backtick spans.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        PreHeading,
+        Checklist,
+        Content,
+    }
+    let mut section = Section::PreHeading;
+    let mut out = String::with_capacity(no_comments.len());
+    let mut modified = comments_modified;
+    let mut fence2: Option<(u8, usize)> = None;
+    let mut at_line_start2 = true;
+    let mut cur2 = no_comments.as_str();
+
+    while !cur2.is_empty() {
+        if at_line_start2 {
+            let line_end = cur2.find('\n').map_or(cur2.len(), |i| i + 1);
+            let line = &cur2[..line_end];
+            let trimmed = line.trim();
+            if let Some((ch, min_count)) = fence2 {
+                out.push_str(line);
+                if is_fence_closer(trimmed, ch, min_count) {
+                    fence2 = None;
+                }
+                cur2 = &cur2[line_end..];
+                continue;
+            }
+            if let Some(opener) = fence_opener(trimmed) {
+                fence2 = Some(opener);
+                out.push_str(line);
+                cur2 = &cur2[line_end..];
+                continue;
+            }
+            if trimmed.is_empty() {
+                out.push_str(line);
+                cur2 = &cur2[line_end..];
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+                if is_unambiguous_checklist_heading(&h)
+                    || (is_generic_checklist_heading(&h) && has_template_scaffold)
+                {
+                    section = Section::Checklist;
+                    modified = true;
+                    cur2 = &cur2[line_end..];
+                    continue;
+                }
+                if is_content_template_heading(&h) {
+                    section = Section::Content;
+                    modified = true;
+                    cur2 = &cur2[line_end..];
+                    continue;
+                }
+                section = Section::Content;
+            } else if is_checkbox_line(trimmed) {
+                if section == Section::Checklist
+                    || (section == Section::PreHeading && has_template_scaffold)
+                {
+                    modified = true;
+                    cur2 = &cur2[line_end..];
+                    continue;
+                }
+            }
+            at_line_start2 = false;
+        }
+
+        // Scan forward for newline, inline backtick span, markdown image `![`,
+        // or `https://` screenshot URL.
+        let bytes = cur2.as_bytes();
+        let mut i = 0usize;
+        let mut hit = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    hit = Some((i, 0u8));
+                    break;
+                }
+                b'`' => {
+                    hit = Some((i, 1u8));
+                    break;
+                }
+                b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                    hit = Some((i, 2u8));
+                    break;
+                }
+                b'h' if cur2[i..].starts_with("https://") => {
+                    hit = Some((i, 3u8));
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some((pos, kind)) = hit else {
+            out.push_str(cur2);
+            break;
+        };
+        out.push_str(&cur2[..pos]);
+        cur2 = &cur2[pos..];
+        match kind {
+            0 => {
+                out.push('\n');
+                cur2 = &cur2[1..];
+                at_line_start2 = true;
+            }
+            1 => {
+                let ticks = cur2.bytes().take_while(|&b| b == b'`').count();
+                if let Some(end) = find_inline_code_end(cur2, ticks) {
+                    out.push_str(&cur2[..end]);
+                    cur2 = &cur2[end..];
+                    at_line_start2 = out.ends_with('\n');
+                } else {
+                    out.push_str(&cur2[..ticks]);
+                    cur2 = &cur2[ticks..];
+                }
+            }
+            2 => {
+                // Markdown image `![alt](url)` on the current line.
+                let line_end = cur2.find('\n').unwrap_or(cur2.len());
+                let line_slice = &cur2[..line_end];
+                let after = &line_slice[2..];
+                if let Some(mid) = after.find("](") {
+                    let after_mid = &after[mid + 2..];
+                    if let Some(end) = after_mid.find(')') {
+                        let consumed = 2 + mid + 2 + end + 1;
+                        cur2 = &cur2[consumed..];
+                        modified = true;
+                        continue;
+                    }
+                }
+                out.push_str("![");
+                cur2 = &cur2[2..];
+            }
+            3 => {
+                let tok_end = cur2
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '`' | '>' | '<' | ')' | ']' | '"' | '\'')
+                    })
+                    .unwrap_or(cur2.len());
+                let tok = &cur2[..tok_end];
+                if is_github_screenshot_url(tok) {
+                    modified = true;
+                } else {
+                    out.push_str(tok);
+                }
+                cur2 = &cur2[tok_end..];
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if !modified {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    let trimmed_out = out.trim();
+    if trimmed_out.len() < 16 {
+        std::borrow::Cow::Borrowed(query)
+    } else if trimmed_out.len() == out.len() {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Owned(trimmed_out.to_owned())
+    }
 }
 
 #[inline]
@@ -545,14 +1386,21 @@ fn materialize_and_postprocess<H>(
     } else {
         Vec::new()
     };
-    let do_boil = opts.demote_boilerplate && !query_wants_meta(query);
+    let wants_meta = query_wants_meta(query);
+    let q_low = if opts.demote_localized_docs || opts.demote_boilerplate {
+        query.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let do_boil = opts.demote_boilerplate && !wants_meta;
+    let do_i18n = opts.demote_localized_docs && query.is_ascii() && !query_wants_i18n(&q_low);
     let do_sym = !sym_terms.is_empty();
     let do_path = !path_terms.is_empty();
     let do_second = opts.max_per_file == 1
         && opts.second_chunk_boost.is_finite()
         && opts.second_chunk_boost > 0.0;
 
-    if !do_sym && !do_path && !do_boil && !do_second {
+    if !do_sym && !do_path && !do_boil && !do_i18n && !do_second {
         if opts.max_per_file == 0 {
             return raw_hits.into_iter().take(top_k).map(to_ranked).collect();
         }
@@ -592,7 +1440,6 @@ fn materialize_and_postprocess<H>(
     let mut results = Vec::with_capacity(raw_hits.len().min(top_k.saturating_mul(2).max(32)));
     let mut threshold: Option<f32> = None;
     let mut next_check = top_k;
-    let mut any_changed = false;
 
     for h in raw_hits {
         let rs = raw_score(&h);
@@ -611,12 +1458,20 @@ fn materialize_and_postprocess<H>(
         if do_path {
             delta += path_bonus_for(&hit, &path_terms, opts.path_boost);
         }
-        if do_boil && is_boilerplate_path(crate::eval::chunk_path(&hit.id)) {
+        let path = crate::eval::chunk_path(&hit.id);
+        let is_boil = is_boilerplate_path(path);
+        let demote_boil = do_boil && is_boil;
+        let demote_i18n = if do_i18n && !(wants_meta && is_boil) {
+            localized_doc_match(path)
+                .is_some_and(|m| !query_mentions_localized_target(&q_low, &m))
+        } else {
+            false
+        };
+        if demote_boil || demote_i18n {
             delta -= 0.12;
         }
         if delta != 0.0 {
             hit.score += delta;
-            any_changed = true;
         }
         results.push(hit);
         if !do_second && results.len() >= next_check {
@@ -667,13 +1522,12 @@ fn materialize_and_postprocess<H>(
         };
         for (best_idx, bonus) in bonuses {
             results[best_idx].score += bonus;
-            any_changed = true;
         }
     }
 
-    if any_changed {
-        results.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
-    }
+    // Always sort by `(score desc, id asc)` so early stopping and a full pass
+    // share the exact same tie-breaking order even when no hit score changed.
+    results.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
     if opts.max_per_file > 0 {
         diversify_by_file(results, opts.max_per_file, top_k)
     } else {
@@ -830,23 +1684,31 @@ pub fn run_ranked_scoped(
             total_ms: total.elapsed().as_secs_f64() * 1000.0,
         });
     }
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(query);
-        bm25_query_owned.as_str()
+    let clean_owned;
+    let effective_query = if opts.clean_query_boilerplate {
+        clean_owned = strip_query_boilerplate(query);
+        clean_owned.as_ref()
     } else {
         query
     };
+    let bm25_query_owned;
+    let bm25_query = if opts.filter_bm25_fillers {
+        bm25_query_owned = strip_bm25_fillers(effective_query);
+        bm25_query_owned.as_str()
+    } else {
+        effective_query
+    };
     let apply_boost = opts.symbol_boost.is_finite()
         && opts.symbol_boost > 0.0
-        && has_symbol_boost_terms(query);
+        && has_symbol_boost_terms(effective_query);
     let apply_path = opts.path_boost.is_finite()
         && opts.path_boost > 0.0
-        && has_symbol_boost_terms(query);
+        && has_symbol_boost_terms(effective_query);
     let post_process = opts.max_per_file > 0
         || apply_boost
         || apply_path
         || opts.demote_boilerplate
+        || opts.demote_localized_docs
         || (opts.second_chunk_boost.is_finite() && opts.second_chunk_boost > 0.0);
     let fuse_k = if post_process { usize::MAX } else { top_k };
 
@@ -855,7 +1717,7 @@ pub fn run_ranked_scoped(
         RankMode::Hybrid => {
             let pool = opts.semantic_candidates.max(top_k);
             let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
-                embed_and_bm25(bm25_index, embedder, query, bm25_query, pool)?;
+                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, pool)?;
             let t_score = Instant::now();
             let fused = hybrid::merge_retrieve_ivf_filtered(
                 &bm25_hits,
@@ -879,7 +1741,7 @@ pub fn run_ranked_scoped(
         RankMode::Rerank => {
             let candidates = opts.semantic_candidates.max(top_k);
             let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
-                embed_and_bm25(bm25_index, embedder, query, bm25_query, candidates)?;
+                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, candidates)?;
             let t_score = Instant::now();
             let fused = hybrid::rerank(&bm25_hits, embeddings, &qvec, fusion_from(opts), fuse_k);
             let score_ms = t_score.elapsed().as_secs_f64() * 1000.0;
@@ -887,7 +1749,7 @@ pub fn run_ranked_scoped(
         }
         RankMode::Semantic => {
             let t_embed = Instant::now();
-            let qvec = embedder.embed_query(query)?;
+            let qvec = embedder.embed_query(effective_query)?;
             let embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
             let t_score = Instant::now();
             let sem_k = if post_process {
@@ -924,7 +1786,7 @@ pub fn run_ranked_scoped(
     let results = materialize_and_postprocess(
         hits,
         top_k,
-        query,
+        effective_query,
         opts,
         apply_boost,
         apply_path,
@@ -995,12 +1857,19 @@ fn run_ranked_segmented(
     }
     let pool = opts.semantic_candidates.max(top_k);
 
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(query);
-        bm25_query_owned.as_str()
+    let clean_owned;
+    let effective_query = if opts.clean_query_boilerplate {
+        clean_owned = strip_query_boilerplate(query);
+        clean_owned.as_ref()
     } else {
         query
+    };
+    let bm25_query_owned;
+    let bm25_query = if opts.filter_bm25_fillers {
+        bm25_query_owned = strip_bm25_fillers(effective_query);
+        bm25_query_owned.as_str()
+    } else {
+        effective_query
     };
 
     let lexical = || {
@@ -1014,13 +1883,13 @@ fn run_ranked_segmented(
     };
     let encode = || -> anyhow::Result<_> {
         let t = Instant::now();
-        let qvec = embedder.embed_query(query)?;
+        let qvec = embedder.embed_query(effective_query)?;
         Ok((qvec, t.elapsed().as_secs_f64() * 1000.0))
     };
     // Only spawn a helper when there is inference to overlap: neither a cheap
     // lookup nor semantic-only retrieval benefits from creating a BM25 thread.
     let (qvec, bm25_hits, mut stats, embed_ms, bm25_ms) =
-        if opts.mode == RankMode::Semantic || embedder.cheap_query(query) {
+        if opts.mode == RankMode::Semantic || embedder.cheap_query(effective_query) {
             let (qvec, embed_ms) = encode()?;
             let (hits, stats, bm25_ms) = lexical();
             (qvec, hits, stats, embed_ms, bm25_ms)
@@ -1041,14 +1910,15 @@ fn run_ranked_segmented(
     };
     let apply_boost = opts.symbol_boost.is_finite()
         && opts.symbol_boost > 0.0
-        && has_symbol_boost_terms(query);
+        && has_symbol_boost_terms(effective_query);
     let apply_path = opts.path_boost.is_finite()
         && opts.path_boost > 0.0
-        && has_symbol_boost_terms(query);
+        && has_symbol_boost_terms(effective_query);
     let post_process = opts.max_per_file > 0
         || apply_boost
         || apply_path
         || opts.demote_boilerplate
+        || opts.demote_localized_docs
         || (opts.second_chunk_boost.is_finite() && opts.second_chunk_boost > 0.0);
     // Keep the full union (<= 2*pool) before boost/diversification so candidates
     // promoted by symbol_boost or file diversity are never prematurely dropped.
@@ -1098,7 +1968,7 @@ fn run_ranked_segmented(
     let results = materialize_and_postprocess(
         hits,
         top_k,
-        query,
+        effective_query,
         opts,
         apply_boost,
         apply_path,
@@ -1161,9 +2031,15 @@ pub struct FusionArgs {
     /// Multi-chunk file corroboration weight when `max_per_file == 1` (`0.0` disables).
     #[arg(long, default_value_t = 0.05)]
     pub second_chunk_boost: f32,
-    /// Disable demotion of unrequested changelog/license/template boilerplate files.
+    /// Disable demotion of unrequested changelog/license/template boilerplate files (ranked modes only).
     #[arg(long)]
     pub no_demote_boilerplate: bool,
+    /// Disable demotion of non-English localized documentation mirrors on ASCII queries (ranked modes only).
+    #[arg(long)]
+    pub no_demote_localized_docs: bool,
+    /// Disable stripping GitHub issue/PR template boilerplate from long queries (ranked modes only).
+    #[arg(long)]
+    pub no_clean_query_boilerplate: bool,
     /// IVF lists to probe (0 = auto). Encoder retrieval uses the same
     /// inverted-file cluster postings as stored in `ivf.bin`.
     #[arg(long, default_value_t = 0)]
@@ -1199,6 +2075,8 @@ impl Default for SearchOpts {
             symbol_boost: 0.06,
             path_boost: 0.0,
             demote_boilerplate: true,
+            demote_localized_docs: true,
+            clean_query_boilerplate: true,
             second_chunk_boost: 0.05,
         }
     }
@@ -1226,6 +2104,8 @@ impl FusionArgs {
             symbol_boost: self.symbol_boost,
             path_boost: 0.0,
             demote_boilerplate: !self.no_demote_boilerplate,
+            demote_localized_docs: !self.no_demote_localized_docs,
+            clean_query_boilerplate: !self.no_clean_query_boilerplate,
             second_chunk_boost: self.second_chunk_boost,
         }
     }
@@ -1483,5 +2363,272 @@ mod tests {
             },
         );
         assert_eq!(out_tied[0].id, "src/tie.rs:10-20");
+    }
+
+    #[test]
+    fn localized_doc_path_detection_handles_translations_and_keeps_english() {
+        assert!(NON_ENGLISH_LANG_CODES.windows(2).all(|w| w[0] < w[1]));
+        assert!(I18N_INTENT_TOKENS.windows(2).all(|w| w[0] < w[1]));
+        assert!(is_localized_doc_path("docs/zh/docs/tutorial/security.md"));
+        assert!(is_localized_doc_path("docs/zh-hant/docs/index.md"));
+        assert!(is_localized_doc_path("docs/zh-Hant-TW/docs/index.md"));
+        assert!(is_localized_doc_path("docs/sr-Latn-RS/guide.md"));
+        assert!(is_localized_doc_path("docs/af/guide.md"));
+        assert!(is_localized_doc_path("docs/nb/guide.md"));
+        assert!(is_localized_doc_path("docs/pt-br/guide.md"));
+        assert!(is_localized_doc_path("i18n/ja/docusaurus/intro.md"));
+        assert!(is_localized_doc_path("README.de-ch.md"));
+        assert!(is_localized_doc_path("README.it.md"));
+        assert!(is_localized_doc_path("CONTRIBUTING.zh-CN.md"));
+
+        assert!(!is_localized_doc_path("docs/en/docs/tutorial/security.md"));
+        assert!(!is_localized_doc_path("docs/source/index.rst"));
+        assert!(!is_localized_doc_path("docs/io/streams.md"));
+        assert!(!is_localized_doc_path("docs/os/signals.md"));
+        assert!(!is_localized_doc_path("docs/be/architecture.md"));
+        assert!(!is_localized_doc_path("README.md"));
+        assert!(!is_localized_doc_path("src/de/serialize.rs"));
+        assert!(!is_localized_doc_path("fastapi/security/oauth2.py"));
+        assert!(!is_localized_doc_path("docs/api/v2/auth.md"));
+        assert!(!is_localized_doc_path("docs/zh-/broken.md"));
+        assert!(!is_localized_doc_path("docs/zh-a-b-c/too_many.md"));
+
+        assert!(!query_wants_i18n("css translate3d transform"));
+        assert!(query_wants_i18n("french readme"));
+        assert!(query_wants_i18n("i18n translation files"));
+        let m_file = localized_doc_match("README.fr.md").unwrap();
+        assert!(query_mentions_localized_target("open readme.fr.md", &m_file));
+        assert!(!query_mentions_localized_target("open readme.md", &m_file));
+        let m_dir = localized_doc_match("docs/ja/guide.md").unwrap();
+        assert!(query_mentions_localized_target("update docs/ja/guide.md", &m_dir));
+        assert!(query_mentions_localized_target("see docs/ja/guide.md.", &m_dir));
+        assert!(query_mentions_localized_target("check docs/ja/", &m_dir));
+        assert!(!query_mentions_localized_target("update guide.md", &m_dir));
+        assert!(!query_mentions_localized_target("update docs/ja/guide.md.bak", &m_dir));
+        // Sibling file under the same localized dir must NOT be exempted by naming another file
+        // (including hyphen-prefixed or non-ASCII filenames).
+        let m_other = localized_doc_match("docs/ja/other.md").unwrap();
+        assert!(!query_mentions_localized_target("update docs/ja/guide.md", &m_other));
+        assert!(!query_mentions_localized_target("update docs/ja/-guide.md", &m_other));
+        assert!(!query_mentions_localized_target("update docs/ja/[guide].md", &m_other));
+        assert!(!query_mentions_localized_target("update docs/ja/概要.md", &m_other));
+        // Explicit localized filename inside a localized dir must be exempted.
+        let m_nested = localized_doc_match("docs/ja/README.fr.md").unwrap();
+        assert!(query_mentions_localized_target("README.fr.md".to_ascii_lowercase().as_str(), &m_nested));
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn localized_demotion_exempts_explicit_targets_meta_and_language_names_without_false_substrings() {
+        // Substring false-positive check: `translate3d` must NOT disable i18n demotion.
+        assert!(!query_wants_i18n(&"css translate3d transform".to_ascii_lowercase()));
+        assert!(query_wants_i18n(&"French README".to_ascii_lowercase()));
+        assert!(query_wants_i18n(&"i18n translation files".to_ascii_lowercase()));
+
+        let make = |id: &str, score: f32| (score, id.to_string(), id.to_string());
+        let opts = SearchOpts {
+            second_chunk_boost: 0.0,
+            symbol_boost: 0.0,
+            ..SearchOpts::default()
+        };
+
+        // Explicit localized filename `README.fr.md` must NOT be demoted.
+        let out = materialize_and_postprocess(
+            vec![make("README.fr.md:1-10", 0.80), make("README.md:1-10", 0.75)],
+            2,
+            "README.fr.md",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out[0].id, "README.fr.md:1-10");
+        assert!((out[0].score - 0.80).abs() < 1e-6);
+
+        // Explicit localized path `docs/ja/guide.md` must NOT be demoted.
+        let out_ja = materialize_and_postprocess(
+            vec![make("docs/ja/guide.md:1-10", 0.80), make("docs/en/guide.md:1-10", 0.75)],
+            2,
+            "update docs/ja/guide.md",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_ja[0].id, "docs/ja/guide.md:1-10");
+        assert!((out_ja[0].score - 0.80).abs() < 1e-6);
+
+        // Language name `"French README"` must NOT demote `README.fr.md`.
+        let out_fr = materialize_and_postprocess(
+            vec![make("README.fr.md:1-10", 0.80), make("README.md:1-10", 0.75)],
+            2,
+            "French README",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_fr[0].id, "README.fr.md:1-10");
+        assert!((out_fr[0].score - 0.80).abs() < 1e-6);
+
+        // `query_wants_meta` ("license") must also exempt `LICENSE.fr.md`.
+        let out_lic = materialize_and_postprocess(
+            vec![make("LICENSE.fr.md:1-10", 0.80), make("src/app.rs:1-10", 0.75)],
+            2,
+            "license",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_lic[0].id, "LICENSE.fr.md:1-10");
+        assert!((out_lic[0].score - 0.80).abs() < 1e-6);
+
+        // P1 regression: explicit `README.fr.md` must exempt `docs/ja/README.fr.md`,
+        // while `docs/ja/guide.md` must exempt `docs/ja/guide.md` without exempting `docs/ja/other.md`.
+        let out_nested = materialize_and_postprocess(
+            vec![make("docs/ja/README.fr.md:1-10", 0.80), make("README.md:1-10", 0.75)],
+            2,
+            "README.fr.md",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_nested[0].id, "docs/ja/README.fr.md:1-10");
+        assert!((out_nested[0].score - 0.80).abs() < 1e-6);
+
+        let out_sibling = materialize_and_postprocess(
+            vec![make("docs/ja/other.md:1-10", 0.80), make("docs/ja/guide.md:1-10", 0.75)],
+            2,
+            "update docs/ja/guide.md",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_sibling[0].id, "docs/ja/guide.md:1-10");
+        assert!((out_sibling[0].score - 0.75).abs() < 1e-6);
+        assert!((out_sibling[1].score - 0.68).abs() < 1e-6);
+
+        // Unrelated `"CSS translate3d"` MUST still demote `docs/zh/css.md`.
+        let out_css = materialize_and_postprocess(
+            vec![make("docs/zh/css.md:1-10", 0.80), make("src/style.css:1-10", 0.75)],
+            2,
+            "CSS translate3d",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out_css[0].id, "src/style.css:1-10");
+        assert!((out_css[1].score - 0.68).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn early_stop_tie_policy_matches_full_pass_with_demoted_tail() {
+        // Codex P2 regression: tied top hits in non-lexical order followed by a
+        // demoted tail must produce the exact same winner whether early-stopped or not.
+        let raw = vec![
+            (0.90f32, "z.rs:1-10".to_string(), "z.rs".to_string()),
+            (0.90f32, "a.rs:1-10".to_string(), "a.rs".to_string()),
+            (0.50f32, "README.fr.md:1-10".to_string(), "README.fr.md".to_string()),
+        ];
+        let opts = SearchOpts {
+            second_chunk_boost: 0.0,
+            symbol_boost: 0.0,
+            max_per_file: 1,
+            ..SearchOpts::default()
+        };
+        let out = materialize_and_postprocess(
+            raw,
+            1,
+            "query parser",
+            &opts,
+            false,
+            false,
+            |r| r.0,
+            |(s, id, title)| RankedHit { id, title, score: s, bm25: 0.5, semantic: s },
+        );
+        assert_eq!(out[0].id, "a.rs:1-10");
+    }
+
+    #[test]
+    fn strip_query_boilerplate_cleans_long_github_templates_and_leaves_short_untouched() {
+        let short = "Allow tilde in URL highlighter";
+        assert!(matches!(
+            strip_query_boilerplate(short),
+            std::borrow::Cow::Borrowed(s) if s == short
+        ));
+
+        let long_issue = "Allow tilde in URL (fixes #3057)\n\
+            <!-- Please explain your PR thoroughly -->\n\
+            ## Type of changes\n\
+            - [X] Bug fix\n\
+            - [ ] New feature\n\
+            - [ ] Documentation / docstrings\n\
+            ### Description\n\
+            URLHighlighter fails to match tilde (~) characters in repository URLs like https://example.com/~user/path.\n\
+            ![screenshot](https://user-images.githubusercontent.com/123/ac9-dd3-b267.png)\n\
+            https://github.com/Textualize/rich/assets/12345/f60cb1bbb2c4\n";
+        let cleaned = strip_query_boilerplate(long_issue);
+        assert!(cleaned.contains("Allow tilde in URL"));
+        assert!(cleaned.contains("URLHighlighter fails to match tilde"));
+        assert!(!cleaned.contains("Please explain"));
+        assert!(!cleaned.contains("Bug fix"));
+        assert!(!cleaned.contains("New feature"));
+        assert!(!cleaned.contains("Type of changes"));
+        assert!(!cleaned.contains("user-images.githubusercontent.com"));
+        assert!(!cleaned.contains("f60cb1bbb2c4"));
+
+        // P1 regression: fenced code blocks and inline code spans must be preserved verbatim.
+        let html_parser_issue = "HTML tokenizer fails to close comment nodes when parsing nested markers.\n\
+            Inline example: `<!-- keep inline comment -->` and `![alt](https://user-images.githubusercontent.com/1/a.png)`.\n\
+            ```html\n\
+            <!-- keep fenced comment -->\n\
+            - [ ] keep fenced checklist\n\
+            ```\n\
+            ### To Reproduce\n\
+            - [ ] Feed the snippet above into parse_html()\n\
+            - [ ] Observe the truncated AST output\n";
+        let cleaned_html = strip_query_boilerplate(html_parser_issue);
+        assert!(cleaned_html.contains("`<!-- keep inline comment -->`"));
+        assert!(cleaned_html.contains("`![alt](https://user-images.githubusercontent.com/1/a.png)`"));
+        assert!(cleaned_html.contains("<!-- keep fenced comment -->"));
+        assert!(cleaned_html.contains("- [ ] keep fenced checklist"));
+        assert!(cleaned_html.contains("- [ ] Feed the snippet above into parse_html()"));
+        assert!(cleaned_html.contains("- [ ] Observe the truncated AST output"));
+
+        // P1 regression: multiline inline backtick span with HTML comment + markdown image,
+        // standalone `## Checklist` with reproduction steps, GitHub source link under
+        // `blob/main/assets/`, and nested non-upload `user-attachments/assets/example/extra`.
+        let edge_issue = "Parser bug after <https://example.com>`<div>\n<!-- keep multiline inline -->\n![alt](https://example.com/a.png)\n</div>`.\n\
+            See https://github.com/org/repo/blob/main/assets/sample.html and https://github.com/user-attachments/assets/example/extra for input.\n\n\
+            ## Checklist\n\
+            - [ ] Open https://github.com/org/repo/blob/main/assets/sample.html\n\
+            - [ ] Run parser on the multiline inline snippet above\n";
+        assert!(edge_issue.len() >= 180);
+        assert!(matches!(
+            strip_query_boilerplate(edge_issue),
+            std::borrow::Cow::Borrowed(s) if s == edge_issue
+        ));
+
+        // P1 regression: long query with no template markup returns Cow::Borrowed untouched.
+        let plain_long = "Line one of a detailed query describing how the scheduler dispatches tasks across worker threads.\n\n\
+            Line two with indentation:\n    let x = compute_next_slot(queue);\n\
+            Ensure whitespace and newlines stay verbatim when no template markup exists.\n";
+        assert!(plain_long.len() >= 180);
+        assert!(matches!(
+            strip_query_boilerplate(plain_long),
+            std::borrow::Cow::Borrowed(s) if s == plain_long
+        ));
     }
 }

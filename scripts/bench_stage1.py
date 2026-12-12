@@ -199,11 +199,15 @@ def safe_extract_tar(tgz_path: Path, dest: Path, expected_commit: str | None = N
 def compute_run_signature(queries_path: Path, worker_bin: Path, args: argparse.Namespace) -> dict:
     q_sha = hashlib.sha256(queries_path.read_bytes()).hexdigest()[:16]
     w_stat = worker_bin.stat()
+    s15_enabled = bool(getattr(args, "s15", False)) or (
+        os.environ.get("HIPS_BENCH_S15", "") not in ("", "0")
+    )
     return {
         "queries_sha16": q_sha,
         "depth": args.depth,
         "no_clean_slices": bool(args.no_clean_slices),
         "ablate": bool(getattr(args, "ablate", False)),
+        "s15": s15_enabled,
         "worker_size": w_stat.st_size,
         "worker_mtime_ns": w_stat.st_mtime_ns,
     }
@@ -255,13 +259,17 @@ def run_benchmark(args: argparse.Namespace) -> Path:
 
     done_tasks: set[str] = set()
     if args.resume and raw_path.exists():
-        if manifest_path.exists():
-            prev_sig = json.loads(manifest_path.read_text())
-            if prev_sig != sig:
-                raise SystemExit(
-                    f"Refusing --resume: run configuration changed.\n"
-                    f"Previous: {prev_sig}\nCurrent:  {sig}"
-                )
+        if not manifest_path.exists():
+            raise SystemExit(
+                f"Refusing --resume: {raw_path} exists without {manifest_path}; "
+                "cannot verify matching run configuration."
+            )
+        prev_sig = json.loads(manifest_path.read_text())
+        if prev_sig != sig:
+            raise SystemExit(
+                f"Refusing --resume: run configuration changed.\n"
+                f"Previous: {prev_sig}\nCurrent:  {sig}"
+            )
         with raw_path.open() as f:
             for line in f:
                 line = line.strip()
@@ -283,6 +291,8 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     worker_cmd = [str(worker_bin), "--depth", str(args.depth)]
     if getattr(args, "ablate", False):
         worker_cmd.append("--ablate")
+    if getattr(args, "s15", False):
+        worker_cmd.append("--s15")
     proc = subprocess.Popen(
         worker_cmd,
         stdin=subprocess.PIPE,
@@ -779,6 +789,12 @@ def evaluate_raw(raw_path: Path, queries_path: Path, out_dir: Path) -> dict:
             "p50": percentile(enc_ms, 50),
             "p90": percentile(enc_ms, 90),
         }
+        if all("encode_clean_ms" in r for r in raw_rows):
+            enc_clean_ms = [r["encode_clean_ms"] for r in raw_rows]
+            summary["latency_ms"]["encode_clean_query"] = {
+                "p50": percentile(enc_clean_ms, 50),
+                "p90": percentile(enc_clean_ms, 90),
+            }
         for var in all_variants:
             if not all(var in r for r in raw_rows):
                 continue
@@ -928,6 +944,7 @@ def main() -> None:
     p_run.add_argument("--resume", action="store_true")
     p_run.add_argument("--no-clean-slices", action="store_true")
     p_run.add_argument("--ablate", action="store_true")
+    p_run.add_argument("--s15", action="store_true")
     p_run.add_argument("--emb-cache-dir", default=None)
 
     p_rep = sub.add_parser("report", help="Compute report from an existing raw.jsonl")

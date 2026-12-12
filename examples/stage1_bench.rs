@@ -59,6 +59,9 @@ fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(50);
     let run_ablations = std::env::args().any(|a| a == "--ablate");
+    let run_s15 = std::env::args().any(|a| a == "--s15")
+        || std::env::var_os("HIPS_BENCH_S15")
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
     let mut build_opts = BuildOpts::default();
     build_opts.quiet = true;
@@ -185,6 +188,15 @@ fn main() -> anyhow::Result<()> {
             let t_enc = Instant::now();
             let qvec = embedder.embed_query(qtext)?;
             let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+            let cleaned_q = query::strip_query_boilerplate(qtext);
+            let clean_changed = cleaned_q.as_ref() != qtext;
+            let (qvec_clean, encode_clean_ms) = if clean_changed {
+                let t_enc_clean = Instant::now();
+                let v = embedder.embed_query(cleaned_q.as_ref())?;
+                (Some(v), t_enc_clean.elapsed().as_secs_f64() * 1e3)
+            } else {
+                (None, encode_ms)
+            };
 
             let t_bm25 = Instant::now();
             let bm25_run = index.search_scoped(qtext, q_depth, scope.as_deref());
@@ -193,9 +205,14 @@ fn main() -> anyhow::Result<()> {
             let bm25_scores: Vec<_> = bm25_run.results.iter().map(|r| r.score).collect();
 
             let run_opts = |opts: SearchOpts| -> anyhow::Result<serde_json::Value> {
+                let active_vec = if opts.clean_query_boilerplate {
+                    qvec_clean.as_deref().unwrap_or(&qvec)
+                } else {
+                    &qvec
+                };
                 let run = query::run_ranked_scoped(
                     &index,
-                    &Fixed(&qvec),
+                    &Fixed(active_vec),
                     qtext,
                     q_depth,
                     &opts,
@@ -230,6 +247,8 @@ fn main() -> anyhow::Result<()> {
                 max_per_file: 0,
                 symbol_boost: 0.0,
                 demote_boilerplate: false,
+                demote_localized_docs: false,
+                clean_query_boilerplate: false,
                 second_chunk_boost: 0.0,
                 ..SearchOpts::default()
             };
@@ -245,6 +264,8 @@ fn main() -> anyhow::Result<()> {
                 "path_glob": path_glob,
                 "scope_matched": scope_matched,
                 "encode_ms": encode_ms,
+                "encode_clean_ms": encode_clean_ms,
+                "clean_changed": clean_changed,
                 "bm25": {
                     "hits": bm25_hits,
                     "scores": bm25_scores,
@@ -256,47 +277,62 @@ fn main() -> anyhow::Result<()> {
                 "hybrid_exact": hybrid_exact,
             });
 
-            if run_ablations {
+            if run_ablations || run_s15 {
                 let b = base_opt(RankMode::Hybrid, false);
-                let ablations: &[(&str, SearchOpts)] = &[
-                    ("t1_cap1", SearchOpts { max_per_file: 1, ..b }),
-                    ("t1_sym06", SearchOpts { symbol_boost: 0.06, ..b }),
-                    (
-                        "t2_boil_cap1",
-                        SearchOpts { demote_boilerplate: true, max_per_file: 1, ..b },
-                    ),
-                    (
-                        "t2_alpha25_sym06_cap1",
-                        SearchOpts { alpha: 0.25, symbol_boost: 0.06, max_per_file: 1, ..b },
-                    ),
-                    (
-                        "t2_alpha25_sym06_boil_cap1",
-                        SearchOpts {
-                            alpha: 0.25,
-                            symbol_boost: 0.06,
-                            demote_boilerplate: true,
-                            max_per_file: 1,
-                            ..b
-                        },
-                    ),
-                    (
-                        "w2_a25_sym06_2nd05_cap1",
-                        SearchOpts {
-                            alpha: 0.25,
-                            symbol_boost: 0.06,
-                            second_chunk_boost: 0.05,
-                            max_per_file: 1,
-                            ..b
-                        },
-                    ),
-                    (
-                        "prod_defaults",
-                        SearchOpts { pq: PqMode::Off, ..SearchOpts::default() },
-                    ),
-                ];
+                let prod = SearchOpts { pq: PqMode::Off, ..SearchOpts::default() };
                 let map = entry.as_object_mut().unwrap();
-                for &(name, opts) in ablations {
-                    map.insert(name.to_owned(), run_opts(opts)?);
+                if run_s15 {
+                    let tier1 = SearchOpts {
+                        demote_localized_docs: false,
+                        clean_query_boilerplate: false,
+                        ..prod
+                    };
+                    let s15: &[(&str, SearchOpts)] = &[
+                        ("tier1_defaults", tier1),
+                        ("s15_i18n", SearchOpts { demote_localized_docs: true, ..tier1 }),
+                        ("s15_cleanq", SearchOpts { clean_query_boilerplate: true, ..tier1 }),
+                        ("prod_defaults", prod),
+                    ];
+                    for &(name, opts) in s15 {
+                        map.insert(name.to_owned(), run_opts(opts)?);
+                    }
+                } else {
+                    let ablations: &[(&str, SearchOpts)] = &[
+                        ("t1_cap1", SearchOpts { max_per_file: 1, ..b }),
+                        ("t1_sym06", SearchOpts { symbol_boost: 0.06, ..b }),
+                        (
+                            "t2_boil_cap1",
+                            SearchOpts { demote_boilerplate: true, max_per_file: 1, ..b },
+                        ),
+                        (
+                            "t2_alpha25_sym06_cap1",
+                            SearchOpts { alpha: 0.25, symbol_boost: 0.06, max_per_file: 1, ..b },
+                        ),
+                        (
+                            "t2_alpha25_sym06_boil_cap1",
+                            SearchOpts {
+                                alpha: 0.25,
+                                symbol_boost: 0.06,
+                                demote_boilerplate: true,
+                                max_per_file: 1,
+                                ..b
+                            },
+                        ),
+                        (
+                            "w2_a25_sym06_2nd05_cap1",
+                            SearchOpts {
+                                alpha: 0.25,
+                                symbol_boost: 0.06,
+                                second_chunk_boost: 0.05,
+                                max_per_file: 1,
+                                ..b
+                            },
+                        ),
+                        ("prod_defaults", prod),
+                    ];
+                    for &(name, opts) in ablations {
+                        map.insert(name.to_owned(), run_opts(opts)?);
+                    }
                 }
             }
 
