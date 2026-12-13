@@ -19,25 +19,69 @@ pub enum Fusion {
     /// absolute BM25 normalization: weak filler hits stay near 0 while rare
     /// exact identifier hits saturate smoothly toward 1).
     Saturated { alpha: f32, bm25_k: f32 },
-    /// Reciprocal rank fusion with constant `k` (Cormack et al., 2009).
+    /// Classic Reciprocal Rank Fusion (Cormack et al., 2009), normalized onto
+    /// `[0, 1]`: `(k + 1) * (0.5 / (k + bm25_rank) + 0.5 / (k + sem_rank))`.
+    /// Multiplying by `(k + 1)` is strictly order-preserving and aligns scores
+    /// with `[0, 1]` post-processing boosts and demotions.
     Rrf { k: f32 },
+    /// Weighted Reciprocal Rank Fusion onto `[0, 1]`:
+    /// `(k + 1) * (alpha / (k + bm25_rank) + (1 - alpha) / (k + sem_rank))`.
+    WeightedRrf { k: f32, alpha: f32 },
+}
+
+#[inline]
+fn sanitize_rrf_k(k: f32) -> f32 {
+    if k.is_finite() { k.max(0.0) } else { 60.0 }
+}
+
+#[inline]
+fn sanitize_alpha(alpha: f32, default: f32) -> f32 {
+    if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { default }
+}
+
+#[inline]
+fn rrf_params(fusion: Fusion) -> Option<(f32, f32)> {
+    match fusion {
+        Fusion::Rrf { k } => Some((sanitize_rrf_k(k), 0.5)),
+        Fusion::WeightedRrf { k, alpha } => Some((sanitize_rrf_k(k), sanitize_alpha(alpha, 0.5))),
+        Fusion::Weighted { .. } | Fusion::Saturated { .. } => None,
+    }
+}
+
+/// Descending score comparator that puts finite numbers strictly ahead of NaN/±∞.
+#[inline]
+fn cmp_score_desc(a: f32, b: f32) -> std::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => b.total_cmp(&a),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    }
 }
 
 impl Fusion {
     pub fn weighted(alpha: f32) -> Self {
-        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
-        Self::Weighted { alpha: a }
+        Self::Weighted { alpha: sanitize_alpha(alpha, 0.0) }
     }
 
     pub fn saturated(alpha: f32, bm25_k: f32) -> Self {
-        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+        let a = sanitize_alpha(alpha, 0.0);
         let k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
         Self::Saturated { alpha: a, bm25_k: k }
     }
 
+    /// Classic unweighted RRF (`alpha = 0.5`), normalized onto `[0, 1]`.
     pub fn rrf(k: f32) -> Self {
-        let kk = if k.is_finite() { k.max(0.0) } else { 60.0 };
-        Self::Rrf { k: kk }
+        Self::Rrf { k: sanitize_rrf_k(k) }
+    }
+
+    /// Weighted RRF with BM25 weight `alpha` and semantic weight `1 - alpha`,
+    /// normalized onto `[0, 1]`.
+    pub fn weighted_rrf(k: f32, alpha: f32) -> Self {
+        Self::WeightedRrf {
+            k: sanitize_rrf_k(k),
+            alpha: sanitize_alpha(alpha, 0.5),
+        }
     }
 }
 
@@ -138,15 +182,29 @@ pub fn merge_retrieve_ivf_filtered(
     // (0 = not on that list), which is what RRF needs.
     let mut by_id: std::collections::HashMap<u32, (HybridHit, usize, usize)> =
         std::collections::HashMap::new();
-    for (rank, h) in sem_hits.into_iter().enumerate() {
-        by_id.insert(h.doc_id, (h, 0, rank + 1));
+    let mut sem_pos = 0usize;
+    for h in sem_hits {
+        let sr = if h.semantic.is_finite() {
+            sem_pos += 1;
+            sem_pos
+        } else {
+            0
+        };
+        by_id.insert(h.doc_id, (h, 0, sr));
     }
-    for (rank, h) in bm25_hits.iter().enumerate() {
+    let mut bm25_pos = 0usize;
+    for h in bm25_hits {
+        let br = if h.score.is_finite() && h.score > 0.0 {
+            bm25_pos += 1;
+            bm25_pos
+        } else {
+            0
+        };
         by_id
             .entry(h.doc_id)
-            .and_modify(|(row, br, _)| {
+            .and_modify(|(row, prev_br, _)| {
                 row.bm25 = h.score;
-                *br = rank + 1;
+                *prev_br = br;
             })
             .or_insert_with(|| {
                 (
@@ -156,7 +214,7 @@ pub fn merge_retrieve_ivf_filtered(
                         bm25: h.score,
                         semantic: embeddings.cosine(h.doc_id, query),
                     },
-                    rank + 1,
+                    br,
                     0,
                 )
             });
@@ -177,29 +235,27 @@ fn fuse_and_truncate(rows: &mut Vec<HybridHit>, fusion: Fusion, k: usize) -> Vec
     let n = rows.len();
     let mut bm25_rank = vec![0usize; n];
     let mut sem_rank = vec![0usize; n];
-    match fusion {
-        Fusion::Weighted { .. } | Fusion::Saturated { .. } => {}
-        Fusion::Rrf { .. } => {
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| {
-                rows[b]
-                    .bm25
-                    .total_cmp(&rows[a].bm25)
-                    .then(rows[a].doc_id.cmp(&rows[b].doc_id))
-            });
-            for (rank, &i) in order.iter().enumerate() {
-                if rows[i].bm25 > 0.0 {
-                    bm25_rank[i] = rank + 1;
-                }
+    if rrf_params(fusion).is_some() {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            cmp_score_desc(rows[a].bm25, rows[b].bm25).then(rows[a].doc_id.cmp(&rows[b].doc_id))
+        });
+        let mut rank = 0usize;
+        for &i in &order {
+            if rows[i].bm25.is_finite() && rows[i].bm25 > 0.0 {
+                rank += 1;
+                bm25_rank[i] = rank;
             }
-            order.sort_by(|&a, &b| {
-                rows[b]
-                    .semantic
-                    .total_cmp(&rows[a].semantic)
-                    .then(rows[a].doc_id.cmp(&rows[b].doc_id))
-            });
-            for (rank, &i) in order.iter().enumerate() {
-                sem_rank[i] = rank + 1;
+        }
+        order.sort_by(|&a, &b| {
+            cmp_score_desc(rows[a].semantic, rows[b].semantic)
+                .then(rows[a].doc_id.cmp(&rows[b].doc_id))
+        });
+        let mut srank = 0usize;
+        for &i in &order {
+            if rows[i].semantic.is_finite() {
+                srank += 1;
+                sem_rank[i] = srank;
             }
         }
     }
@@ -218,6 +274,7 @@ fn fuse_union(
     }
     match fusion {
         Fusion::Weighted { alpha } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
             let (lo, hi) = min_max(rows.iter().filter(|r| r.bm25 > 0.0).map(|r| r.bm25));
             let span = hi - lo;
             for r in rows.iter_mut() {
@@ -234,6 +291,8 @@ fn fuse_union(
             }
         }
         Fusion::Saturated { alpha, bm25_k } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
+            let bm25_k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
             for r in rows.iter_mut() {
                 let n = if r.bm25 <= 0.0 {
                     0.0
@@ -243,16 +302,20 @@ fn fuse_union(
                 r.score = alpha * n + (1.0 - alpha) * r.semantic;
             }
         }
-        Fusion::Rrf { k: rrf_k } => {
+        Fusion::Rrf { .. } | Fusion::WeightedRrf { .. } => {
+            let (rrf_k, alpha) = rrf_params(fusion).unwrap();
+            let scale = rrf_k + 1.0;
+            let w_b = alpha;
+            let w_s = 1.0 - alpha;
             for (i, r) in rows.iter_mut().enumerate() {
-                let mut s = 0.0;
+                let mut s = 0.0f32;
                 if sem_rank[i] > 0 {
-                    s += 1.0 / (rrf_k + sem_rank[i] as f32);
+                    s += w_s * scale / (rrf_k + sem_rank[i] as f32);
                 }
                 if bm25_rank[i] > 0 {
-                    s += 1.0 / (rrf_k + bm25_rank[i] as f32);
+                    s += w_b * scale / (rrf_k + bm25_rank[i] as f32);
                 }
-                r.score = s;
+                r.score = s.min(1.0);
             }
         }
     }
@@ -308,9 +371,7 @@ pub fn semantic_pool_filtered(
         })
         .collect();
     top_k_by(&mut rows, pool, |a, b| {
-        b.semantic
-            .total_cmp(&a.semantic)
-            .then(a.doc_id.cmp(&b.doc_id))
+        cmp_score_desc(a.semantic, b.semantic).then(a.doc_id.cmp(&b.doc_id))
     });
     rows
 }
@@ -551,6 +612,154 @@ mod tests {
         assert!(fused.len() <= 7, "expected <= 7 fused hits, got {}", fused.len());
         assert!(fused.len() >= 5);
     }
+
+    #[test]
+    fn rrf_scores_are_normalized_and_segmented_rerank_matches_single() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v0 = vec![1.0f32, 0.0, 0.0, 0.0]; // best semantic (cos = 1.0)
+        let mut v1 = vec![0.0f32, 1.0, 0.0, 0.0]; // worst semantic (cos = 0.0)
+        let mut v2 = vec![0.7f32, 0.7, 0.0, 0.0]; // mid semantic (cos ≈ 0.707)
+        crate::embeddings::l2_normalize(&mut v0);
+        crate::embeddings::l2_normalize(&mut v1);
+        crate::embeddings::l2_normalize(&mut v2);
+        crate::embeddings::write_f16(dir.path(), 4, &[v0, v1, v2]).unwrap();
+        let store = EmbeddingStore::open(dir.path()).unwrap();
+        let query = [1.0f32, 0.0, 0.0, 0.0];
+
+        // Doc 1 is BM25 #1, Doc 0 is BM25 #2 + Semantic #1, Doc 2 is Semantic #2 (absent from BM25).
+        let bm25 = vec![
+            SearchHit { doc_id: 1, score: 10.0 },
+            SearchHit { doc_id: 0, score: 5.0 },
+        ];
+        let single_merge = merge_retrieve(&bm25, &store, &query, Fusion::rrf(60.0), 3, 3);
+        for h in &single_merge {
+            assert!(h.score >= 0.0 && h.score <= 1.0 + 1e-6, "score out of [0,1]: {}", h.score);
+        }
+        // If a doc is rank 1 in both lists, its normalized RRF score must be exactly 1.0.
+        let both_top = merge_retrieve(
+            &[SearchHit { doc_id: 0, score: 10.0 }],
+            &store,
+            &query,
+            Fusion::rrf(60.0),
+            3,
+            3,
+        );
+        assert_eq!(both_top[0].doc_id, 0);
+        assert!((both_top[0].score - 1.0).abs() < 1e-6, "got {}", both_top[0].score);
+
+        // Weighted RRF with alpha=0.25 gives 0.75 weight to semantic #1 (doc 0) vs 0.25 to BM25 #1 (doc 1).
+        let wrrf = merge_retrieve(&bm25, &store, &query, Fusion::weighted_rrf(60.0, 0.25), 3, 3);
+        assert_eq!(wrrf[0].doc_id, 0);
+        assert!((wrrf[0].score - (0.75 + 0.25 * 61.0 / 62.0)).abs() < 1e-5);
+
+        // Regression test: `segmented_rerank` with RRF must match single-index `rerank`
+        // (including unsorted inputs, ties, nonpositive BM25, and k=0 / invalid direct enum).
+        let single_rerank = rerank(&bm25, &store, &query, Fusion::weighted_rrf(60.0, 0.25), 2);
+        let stores = SegmentStores {
+            stores: vec![Some(EmbeddingStore::open(dir.path()).unwrap())],
+        };
+        let seg_bm25 = vec![(0usize, 1u32, 10.0f32), (0usize, 0u32, 5.0f32)];
+        let seg_rerank = segmented_rerank(
+            &seg_bm25,
+            &stores,
+            &query,
+            Fusion::weighted_rrf(60.0, 0.25),
+            2,
+        );
+        assert_eq!(seg_rerank.len(), single_rerank.len());
+        for (a, b) in seg_rerank.iter().zip(single_rerank.iter()) {
+            assert_eq!(a.doc_id, b.doc_id);
+            assert!((a.score - b.score).abs() < 1e-6);
+        }
+
+        // Direct enum construction with invalid parameters must be sanitized safely,
+        // and k=0 must produce finite weighted reciprocal ranks bounded by 1.0.
+        let direct_nan = merge_retrieve(&bm25, &store, &query, Fusion::Rrf { k: f32::NAN }, 3, 3);
+        assert!(direct_nan.iter().all(|h| h.score.is_finite() && h.score <= 1.0));
+        let k0 = merge_retrieve(
+            &[SearchHit { doc_id: 0, score: 10.0 }],
+            &store,
+            &query,
+            Fusion::WeightedRrf { k: 0.0, alpha: 0.3 },
+            3,
+            3,
+        );
+        assert_eq!(k0[0].doc_id, 0);
+        assert!(k0[0].score <= 1.0 && (k0[0].score - 1.0).abs() < 1e-6);
+        assert!(merge_retrieve(&[], &store, &query, Fusion::rrf(60.0), 0, 3).is_empty());
+    }
+
+    #[test]
+    fn segmented_hybrid_empty_sem_pool_does_not_invent_semantic_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v0 = vec![1.0f32, 0.0, 0.0, 0.0];
+        crate::embeddings::l2_normalize(&mut v0);
+        crate::embeddings::write_f16(dir.path(), 4, &[v0]).unwrap();
+        // Segment 0 has embeddings; segment 1 has no embeddings sidecar (`None`).
+        let stores = SegmentStores {
+            stores: vec![Some(EmbeddingStore::open(dir.path()).unwrap()), None],
+        };
+        let query = [1.0f32, 0.0, 0.0, 0.0];
+        // Hybrid query scoped to segment 1 yields BM25 hits and an empty semantic pool.
+        let seg_bm25 = vec![(1usize, 0u32, 10.0f32), (1usize, 1u32, 5.0f32)];
+        let hybrid = segmented_fuse(
+            &seg_bm25,
+            Vec::new(),
+            &stores,
+            &query,
+            Fusion::rrf(60.0),
+            2,
+        );
+        assert_eq!(hybrid.len(), 2);
+        // Must receive ONLY BM25 RRF credit (`<= 0.5`), never invented semantic ranks.
+        assert!((hybrid[0].score - 0.5).abs() < 1e-6, "got {}", hybrid[0].score);
+        assert!((hybrid[1].score - 0.5 * 61.0 / 62.0).abs() < 1e-6, "got {}", hybrid[1].score);
+
+        // Even in explicit `segmented_rerank`, segment 1 (missing store) must not get semantic credit,
+        // while segment 0 (with store) does.
+        let mixed_bm25 = vec![
+            (1usize, 0u32, 10.0f32),
+            (0usize, 0u32, 5.0f32),
+            (1usize, 1u32, 0.0f32),
+        ];
+        let rr = segmented_rerank(&mixed_bm25, &stores, &query, Fusion::rrf(60.0), 3);
+        let seg0 = rr.iter().find(|h| h.segment == 0).unwrap();
+        let seg1_top = rr.iter().find(|h| h.segment == 1 && h.doc_id == 0).unwrap();
+        let seg1_zero = rr.iter().find(|h| h.segment == 1 && h.doc_id == 1).unwrap();
+        // seg0 is BM25 #2 + semantic #1 => 0.5 * 61/62 + 0.5 * 61/61
+        assert!((seg0.score - (0.5 * 61.0 / 62.0 + 0.5)).abs() < 1e-6);
+        // seg1_top is BM25 #1 + no semantic store => 0.5 only
+        assert!((seg1_top.score - 0.5).abs() < 1e-6);
+        // seg1_zero has nonpositive BM25 + no semantic store => 0.0
+        assert_eq!(seg1_zero.score, 0.0);
+    }
+
+    #[test]
+    fn rrf_nan_cosine_never_gets_rank_one_and_unsorted_rerank_matches_single() {
+        let mut rows = vec![
+            HybridHit { doc_id: 0, score: 0.0, bm25: 2.0, semantic: f32::NAN },
+            HybridHit { doc_id: 1, score: 0.0, bm25: 10.0, semantic: 0.8 },
+            HybridHit { doc_id: 2, score: 0.0, bm25: 0.0, semantic: 0.8 },
+        ];
+        let out = fuse_and_truncate(&mut rows, Fusion::rrf(60.0), 3);
+        // Doc 1 is BM25 #1 and semantic #1 (tie broken by doc_id: 1 < 2); doc 0 has NaN semantic => no sem credit.
+        assert_eq!(out[0].doc_id, 1);
+        assert!((out[0].score - 1.0).abs() < 1e-6);
+        let doc0 = out.iter().find(|h| h.doc_id == 0).unwrap();
+        assert!((doc0.score - 0.5 * 61.0 / 62.0).abs() < 1e-6);
+
+        // Segmented hybrid must also deny RRF semantic credit to non-finite pool entries.
+        let stores = SegmentStores { stores: vec![None] };
+        let seg_sem = vec![
+            SegHybridHit { segment: 0, doc_id: 9, score: f32::NAN, bm25: 0.0, semantic: f32::NAN },
+            SegHybridHit { segment: 0, doc_id: 2, score: 0.7, bm25: 0.0, semantic: 0.7 },
+        ];
+        let seg_out = segmented_fuse(&[], seg_sem, &stores, &[1.0, 0.0, 0.0, 0.0], Fusion::rrf(60.0), 2);
+        assert_eq!(seg_out[0].doc_id, 2);
+        assert!((seg_out[0].score - 0.5).abs() < 1e-6);
+        assert_eq!(seg_out[1].doc_id, 9);
+        assert_eq!(seg_out[1].score, 0.0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +784,10 @@ pub struct SegmentStores {
 }
 
 impl SegmentStores {
+    fn has_store(&self, segment: usize) -> bool {
+        self.stores.get(segment).and_then(|s| s.as_ref()).is_some()
+    }
+
     fn cosine(&self, segment: usize, doc_id: u32, query: &[f32]) -> f32 {
         match self.stores.get(segment).and_then(|s| s.as_ref()) {
             Some(store) => store.cosine(doc_id, query),
@@ -730,8 +943,7 @@ fn segmented_exact_pool_scoped(
         return (Vec::new(), 0);
     }
     let compare = |a: &SegHybridHit, b: &SegHybridHit| {
-        b.score
-            .total_cmp(&a.score)
+        cmp_score_desc(a.score, b.score)
             .then(a.segment.cmp(&b.segment))
             .then(a.doc_id.cmp(&b.doc_id))
     };
@@ -823,9 +1035,29 @@ fn segmented_exact_pool_scoped(
     (rows, scored.into_inner())
 }
 
+/// Rerank BM25 hits from a segmented index using cosine against per-segment
+/// embeddings (explicit `RankMode::Rerank` counterpart to single-index [`rerank`]).
+///
+/// Unlike [`segmented_fuse`], semantic ranks for RRF are derived over the
+/// re-scored BM25 candidates that have a valid embedding store; segments
+/// missing an embeddings sidecar receive no semantic RRF credit.
+pub fn segmented_rerank(
+    bm25_hits: &[(usize, u32, f32)],
+    stores: &SegmentStores,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+) -> Vec<SegHybridHit> {
+    segmented_fuse_inner(bm25_hits, Vec::new(), stores, query, fusion, k, true)
+}
+
 /// Fuse BM25 hits (as `(segment, doc_id, score)`) with the semantic pool.
 /// Same union/normalization semantics as [`merge_retrieve`], addressed by
 /// (segment, doc_id) instead of a single index's doc_id.
+///
+/// An empty `sem_hits` list leaves semantic RRF ranks at `0` (lexical-only
+/// credit), matching single-index merge semantics when a query scope has no
+/// vector hits. For `RankMode::Rerank`, call [`segmented_rerank`].
 pub fn segmented_fuse(
     bm25_hits: &[(usize, u32, f32)],
     sem_hits: Vec<SegHybridHit>,
@@ -834,21 +1066,47 @@ pub fn segmented_fuse(
     fusion: Fusion,
     k: usize,
 ) -> Vec<SegHybridHit> {
+    segmented_fuse_inner(bm25_hits, sem_hits, stores, query, fusion, k, false)
+}
+
+fn segmented_fuse_inner(
+    bm25_hits: &[(usize, u32, f32)],
+    sem_hits: Vec<SegHybridHit>,
+    stores: &SegmentStores,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+    is_rerank: bool,
+) -> Vec<SegHybridHit> {
     if k == 0 {
         return Vec::new();
     }
     let key = |si: usize, doc: u32| ((si as u64) << 32) | doc as u64;
     let mut by_id: std::collections::HashMap<u64, (SegHybridHit, usize, usize)> =
         std::collections::HashMap::new();
-    for (rank, h) in sem_hits.into_iter().enumerate() {
-        by_id.insert(key(h.segment, h.doc_id), (h, 0, rank + 1));
+    let mut sem_pos = 0usize;
+    for h in sem_hits {
+        let sr = if h.semantic.is_finite() {
+            sem_pos += 1;
+            sem_pos
+        } else {
+            0
+        };
+        by_id.insert(key(h.segment, h.doc_id), (h, 0, sr));
     }
-    for (rank, &(si, doc_id, score)) in bm25_hits.iter().enumerate() {
+    let mut bm25_pos = 0usize;
+    for &(si, doc_id, score) in bm25_hits {
+        let br = if score.is_finite() && score > 0.0 {
+            bm25_pos += 1;
+            bm25_pos
+        } else {
+            0
+        };
         by_id
             .entry(key(si, doc_id))
-            .and_modify(|(row, br, _)| {
+            .and_modify(|(row, prev_br, _)| {
                 row.bm25 = score;
-                *br = rank + 1;
+                *prev_br = br;
             })
             .or_insert_with(|| {
                 (
@@ -859,7 +1117,7 @@ pub fn segmented_fuse(
                         bm25: score,
                         semantic: stores.cosine(si, doc_id, query),
                     },
-                    rank + 1,
+                    br,
                     0,
                 )
             });
@@ -878,6 +1136,7 @@ pub fn segmented_fuse(
     }
     match fusion {
         Fusion::Weighted { alpha } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
             let (lo, hi) = min_max(rows.iter().filter(|r| r.bm25 > 0.0).map(|r| r.bm25));
             let span = hi - lo;
             for r in rows.iter_mut() {
@@ -894,6 +1153,8 @@ pub fn segmented_fuse(
             }
         }
         Fusion::Saturated { alpha, bm25_k } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
+            let bm25_k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
             for r in rows.iter_mut() {
                 let n = if r.bm25 <= 0.0 {
                     0.0
@@ -903,16 +1164,51 @@ pub fn segmented_fuse(
                 r.score = alpha * n + (1.0 - alpha) * r.semantic;
             }
         }
-        Fusion::Rrf { k: rrf_k } => {
+        Fusion::Rrf { .. } | Fusion::WeightedRrf { .. } => {
+            let (rrf_k, alpha) = rrf_params(fusion).unwrap();
+            if is_rerank {
+                // Match single-index `rerank` / `fuse_and_truncate`: re-sort BM25
+                // scores and rank finite semantic scores for segments with stores.
+                bm25_rank.fill(0);
+                sem_rank.fill(0);
+                let mut order: Vec<usize> = (0..rows.len()).collect();
+                order.sort_by(|&a, &b| {
+                    cmp_score_desc(rows[a].bm25, rows[b].bm25)
+                        .then(rows[a].segment.cmp(&rows[b].segment))
+                        .then(rows[a].doc_id.cmp(&rows[b].doc_id))
+                });
+                let mut brank = 0usize;
+                for &i in &order {
+                    if rows[i].bm25.is_finite() && rows[i].bm25 > 0.0 {
+                        brank += 1;
+                        bm25_rank[i] = brank;
+                    }
+                }
+                order.sort_by(|&a, &b| {
+                    cmp_score_desc(rows[a].semantic, rows[b].semantic)
+                        .then(rows[a].segment.cmp(&rows[b].segment))
+                        .then(rows[a].doc_id.cmp(&rows[b].doc_id))
+                });
+                let mut srank = 0usize;
+                for &i in &order {
+                    if stores.has_store(rows[i].segment) && rows[i].semantic.is_finite() {
+                        srank += 1;
+                        sem_rank[i] = srank;
+                    }
+                }
+            }
+            let scale = rrf_k + 1.0;
+            let w_b = alpha;
+            let w_s = 1.0 - alpha;
             for (i, r) in rows.iter_mut().enumerate() {
-                let mut score = 0.0;
+                let mut score = 0.0f32;
                 if sem_rank[i] > 0 {
-                    score += 1.0 / (rrf_k + sem_rank[i] as f32);
+                    score += w_s * scale / (rrf_k + sem_rank[i] as f32);
                 }
                 if bm25_rank[i] > 0 {
-                    score += 1.0 / (rrf_k + bm25_rank[i] as f32);
+                    score += w_b * scale / (rrf_k + bm25_rank[i] as f32);
                 }
-                r.score = score;
+                r.score = score.min(1.0);
             }
         }
     }

@@ -728,9 +728,9 @@ cargo build --release --features semantic
 Queries use the model's required prefix (`Represent this query for
 searching relevant code: `) inside the embedder; documents are encoded
 as raw code. Vectors are stored as memory-mapped FP16, 768-d,
-L2-normalized. Default fusion is min-max weighted BM25+cosine
-(`--fusion weighted --alpha 0.15`); reciprocal rank fusion is optional
-(`--fusion rrf`).
+L2-normalized. Default fusion is min-max weighted BM25+cosine (`--fusion weighted --alpha 0.25`);
+normalized reciprocal rank fusion is optional via `--fusion rrf` (equal weights)
+or `--fusion weighted-rrf --alpha <w>` with `--rrf-k 60`.
 
 Search queries automatically use a persistent vector cache shared across
 repositories and indexes. The encoder checks the exact, complete query text in

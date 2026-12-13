@@ -62,6 +62,9 @@ fn main() -> anyhow::Result<()> {
     let run_s15 = std::env::args().any(|a| a == "--s15")
         || std::env::var_os("HIPS_BENCH_S15")
             .is_some_and(|v| !v.is_empty() && v != "0");
+    let run_fusion = std::env::args().any(|a| a == "--fusion-bench")
+        || std::env::var_os("HIPS_BENCH_FUSION")
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
     let mut build_opts = BuildOpts::default();
     build_opts.quiet = true;
@@ -170,7 +173,7 @@ fn main() -> anyhow::Result<()> {
                     "score_ms": 0.0,
                     "vector_stats": null,
                 });
-                results.push(serde_json::json!({
+                let mut entry = serde_json::json!({
                     "id": qid,
                     "mode": mode,
                     "path_glob": path_glob,
@@ -181,7 +184,41 @@ fn main() -> anyhow::Result<()> {
                     "semantic_exact": empty,
                     "hybrid_hnsw": empty,
                     "hybrid_exact": empty,
-                }));
+                });
+                let map = entry.as_object_mut().unwrap();
+                if run_ablations {
+                    for name in [
+                        "t1_cap1",
+                        "t1_sym06",
+                        "t2_boil_cap1",
+                        "t2_alpha25_sym06_cap1",
+                        "t2_alpha25_sym06_boil_cap1",
+                        "w2_a25_sym06_2nd05_cap1",
+                        "prod_defaults",
+                    ] {
+                        map.entry(name.to_owned()).or_insert_with(|| empty.clone());
+                    }
+                }
+                if run_s15 {
+                    for name in ["tier1_defaults", "s15_i18n", "s15_cleanq", "prod_defaults"] {
+                        map.entry(name.to_owned()).or_insert_with(|| empty.clone());
+                    }
+                }
+                if run_fusion {
+                    for name in [
+                        "prod_defaults",
+                        "rrf_k60",
+                        "rrf_k20",
+                        "wrrf_k60_a35",
+                        "wrrf_k20_a35",
+                        "wrrf_k60_a25",
+                        "sat_a25_k10",
+                        "sat_a30_k10",
+                    ] {
+                        map.entry(name.to_owned()).or_insert_with(|| empty.clone());
+                    }
+                }
+                results.push(entry);
                 continue;
             }
 
@@ -277,26 +314,11 @@ fn main() -> anyhow::Result<()> {
                 "hybrid_exact": hybrid_exact,
             });
 
-            if run_ablations || run_s15 {
+            if run_ablations || run_s15 || run_fusion {
                 let b = base_opt(RankMode::Hybrid, false);
                 let prod = SearchOpts { pq: PqMode::Off, ..SearchOpts::default() };
                 let map = entry.as_object_mut().unwrap();
-                if run_s15 {
-                    let tier1 = SearchOpts {
-                        demote_localized_docs: false,
-                        clean_query_boilerplate: false,
-                        ..prod
-                    };
-                    let s15: &[(&str, SearchOpts)] = &[
-                        ("tier1_defaults", tier1),
-                        ("s15_i18n", SearchOpts { demote_localized_docs: true, ..tier1 }),
-                        ("s15_cleanq", SearchOpts { clean_query_boilerplate: true, ..tier1 }),
-                        ("prod_defaults", prod),
-                    ];
-                    for &(name, opts) in s15 {
-                        map.insert(name.to_owned(), run_opts(opts)?);
-                    }
-                } else {
+                if run_ablations {
                     let ablations: &[(&str, SearchOpts)] = &[
                         ("t1_cap1", SearchOpts { max_per_file: 1, ..b }),
                         ("t1_sym06", SearchOpts { symbol_boost: 0.06, ..b }),
@@ -331,7 +353,44 @@ fn main() -> anyhow::Result<()> {
                         ("prod_defaults", prod),
                     ];
                     for &(name, opts) in ablations {
-                        map.insert(name.to_owned(), run_opts(opts)?);
+                        if !map.contains_key(name) {
+                            map.insert(name.to_owned(), run_opts(opts)?);
+                        }
+                    }
+                }
+                if run_s15 {
+                    let tier1 = SearchOpts {
+                        demote_localized_docs: false,
+                        clean_query_boilerplate: false,
+                        ..prod
+                    };
+                    let s15: &[(&str, SearchOpts)] = &[
+                        ("tier1_defaults", tier1),
+                        ("s15_i18n", SearchOpts { demote_localized_docs: true, ..tier1 }),
+                        ("s15_cleanq", SearchOpts { clean_query_boilerplate: true, ..tier1 }),
+                        ("prod_defaults", prod),
+                    ];
+                    for &(name, opts) in s15 {
+                        if !map.contains_key(name) {
+                            map.insert(name.to_owned(), run_opts(opts)?);
+                        }
+                    }
+                }
+                if run_fusion {
+                    let fvars: &[(&str, SearchOpts)] = &[
+                        ("prod_defaults", prod),
+                        ("rrf_k60", SearchOpts { fusion: query::FusionArg::Rrf, rrf_k: 60.0, ..prod }),
+                        ("rrf_k20", SearchOpts { fusion: query::FusionArg::Rrf, rrf_k: 20.0, ..prod }),
+                        ("wrrf_k60_a35", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 60.0, alpha: 0.35, ..prod }),
+                        ("wrrf_k20_a35", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 20.0, alpha: 0.35, ..prod }),
+                        ("wrrf_k60_a25", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 60.0, alpha: 0.25, ..prod }),
+                        ("sat_a25_k10", SearchOpts { fusion: query::FusionArg::Saturated, alpha: 0.25, bm25_k: 10.0, ..prod }),
+                        ("sat_a30_k10", SearchOpts { fusion: query::FusionArg::Saturated, alpha: 0.30, bm25_k: 10.0, ..prod }),
+                    ];
+                    for &(name, opts) in fvars {
+                        if !map.contains_key(name) {
+                            map.insert(name.to_owned(), run_opts(opts)?);
+                        }
                     }
                 }
             }

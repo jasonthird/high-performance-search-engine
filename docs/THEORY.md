@@ -566,16 +566,18 @@ BM25 overlap on separate threads; vector scoring waits for the query
 embedding. A lexical-only candidate still receives a point cosine score,
 so a missed IVF cluster does not exclude a BM25 hit from hybrid fusion.
 
-Weighted fusion is the default, with `alpha = 0.15`:
+Weighted fusion is the default, with `alpha = 0.25`:
 
 ```
 score = alpha * normalized_bm25 + (1 - alpha) * cosine
 ```
 
 BM25 is min-max normalized over the candidate union, with lexical misses
-remaining zero. Cosine is already in [-1, 1]. RRF remains available via
-`--fusion rrf`, using the sum of `1 / (rrf_k + rank)` with default
-`rrf_k = 60` (Cormack, Clarke & Buettcher, SIGIR 2009).
+remaining zero. Cosine is already in [-1, 1]. Normalized RRF remains available
+via `--fusion rrf` (equal `0.5 / 0.5` weights) and `--fusion weighted-rrf`
+(using `--alpha` for BM25 and `1 - alpha` for semantic), scaled by `(rrf_k + 1)`
+onto `[0, 1]` with default `rrf_k = 60` (Cormack, Clarke & Buettcher, SIGIR 2009)
+so scores align with `[0, 1]` post-processing boosts and demotions.
 
 Historical measurements on 31k code chunks (4,567 natural-language queries,
 800 identifier queries) motivated these defaults:

@@ -75,6 +75,7 @@ pub enum FusionArg {
     Weighted,
     Saturated,
     Rrf,
+    WeightedRrf,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -165,6 +166,7 @@ fn fusion_from(opts: &SearchOpts) -> crate::hybrid::Fusion {
         FusionArg::Weighted => crate::hybrid::Fusion::weighted(opts.alpha),
         FusionArg::Saturated => crate::hybrid::Fusion::saturated(opts.alpha, opts.bm25_k),
         FusionArg::Rrf => crate::hybrid::Fusion::rrf(opts.rrf_k),
+        FusionArg::WeightedRrf => crate::hybrid::Fusion::weighted_rrf(opts.rrf_k, opts.alpha),
     }
 }
 
@@ -1942,9 +1944,8 @@ fn run_ranked_segmented(
         }
         RankMode::Rerank => {
             // Cosine only on the BM25 candidates.
-            hybrid::segmented_fuse(
+            hybrid::segmented_rerank(
                 &bm25_hits,
-                Vec::new(),
                 stores,
                 &qvec,
                 fusion_from(opts),
@@ -2012,13 +2013,13 @@ pub struct FusionArgs {
     /// before fusion (`hybrid` / `rerank`).
     #[arg(long, default_value_t = 200)]
     pub semantic_candidates: usize,
-    /// Score fusion: min-max weighted mix, or reciprocal rank fusion.
+    /// Score fusion: min-max weighted mix, saturating BM25 mix, RRF, or weighted RRF.
     #[arg(long, value_enum, default_value_t = FusionArg::Weighted)]
     pub fusion: FusionArg,
-    /// BM25 weight for `--fusion weighted` (semantic weight is 1-alpha).
+    /// BM25 weight for `weighted`, `saturated`, and `weighted-rrf` fusion (semantic weight is 1-alpha).
     #[arg(long, default_value_t = 0.25)]
     pub alpha: f32,
-    /// RRF constant k (Cormack et al.).
+    /// RRF constant k (Cormack et al.) for `rrf` and `weighted-rrf` (scores normalized onto [0, 1]).
     #[arg(long, default_value_t = 60.0)]
     pub rrf_k: f32,
     /// Max chunks kept per unique file in pass 1 before backfilling to `top_k`
