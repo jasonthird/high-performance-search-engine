@@ -728,7 +728,8 @@ cargo build --release --features semantic
 Queries use the model's required prefix (`Represent this query for
 searching relevant code: `) inside the embedder; documents are encoded
 as raw code. Vectors are stored as memory-mapped FP16, 768-d,
-L2-normalized. Default fusion is min-max weighted BM25+cosine (`--fusion weighted --alpha 0.25`);
+L2-normalized. Default fusion is min-max weighted BM25+cosine (`--fusion weighted --alpha 0.25`,
+with English stopwords dropped from the BM25 leg of natural-language queries; `--keep-query-stopwords` keeps them);
 normalized reciprocal rank fusion is optional via `--fusion rrf` (equal weights)
 or `--fusion weighted-rrf --alpha <w>` with `--rrf-k 60`.
 
@@ -1301,7 +1302,8 @@ hybrid (default)       0.696          0.993
 ```
 
 Three defaults were set from these measurements: fusion is min-max weighted
-with `alpha 0.15` (RRF at equal weight dragged hybrid to 0.569 on NL);
+with `alpha 0.15` (RRF at equal weight dragged hybrid to 0.569 on NL; since
+raised to 0.25 on the Stage-1 benchmarks, see `docs/THEORY.md`);
 `nprobe` defaults to half the IVF clusters (the old cap of 8 probes cost a
 third of semantic recall — see the curve in `IvfIndex::auto_nprobe`); and
 PQ/ADC scoring is no longer used automatically — measured on 31k chunks it

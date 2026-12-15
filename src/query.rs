@@ -104,6 +104,9 @@ pub struct SearchOpts {
     /// Strip conversational/agent filler words on the BM25 query leg only
     /// (zero reindex; CodeRankEmbed still sees the full query).
     pub filter_bm25_fillers: bool,
+    /// Drop English stopwords from the BM25 leg of a natural-language query
+    /// (see [`strip_bm25_stopwords`]); the encoder still sees the full query.
+    pub drop_query_stopwords: bool,
     /// Max chunks kept per unique file in pass 1 before backfilling to `top_k`
     /// (`0` = unlimited / disabled).
     pub max_per_file: usize,
@@ -183,26 +186,32 @@ const BM25_AGENT_FILLERS: &[&str] = &[
     "who", "why", "work", "works", "would",
 ];
 
+/// A whitespace token that reads as code rather than prose: call syntax
+/// (`find()`), a backtick-quoted name, or a snake_case / camelCase / dotted /
+/// qualified identifier. Such tokens are never dropped from the BM25 leg.
+fn is_code_token(tok: &str) -> bool {
+    if tok.contains("()") || tok.starts_with('`') {
+        return true;
+    }
+    let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    trimmed.contains('_')
+        || trimmed.contains('.')
+        || trimmed.contains(':')
+        || trimmed.chars().skip(1).any(|c| c.is_uppercase())
+}
+
 /// Remove agent filler words from a BM25 query string, preserving code tokens
 /// and falling back to the original query if nothing survives.
 pub fn strip_bm25_fillers(query: &str) -> String {
     let kept: Vec<&str> = query
         .split_whitespace()
         .filter(|tok| {
-            // Preserve explicit call syntax (e.g. `find()`), qualified/snake/camel identifiers.
-            if tok.contains("()") {
+            if is_code_token(tok) {
                 return true;
             }
             let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
             if trimmed.is_empty() {
                 return false;
-            }
-            if trimmed.contains('_')
-                || trimmed.contains('.')
-                || trimmed.contains(':')
-                || trimmed.chars().skip(1).any(|c| c.is_uppercase())
-            {
-                return true;
             }
             let lower = trimmed.to_ascii_lowercase();
             BM25_AGENT_FILLERS.binary_search(&lower.as_str()).is_err()
@@ -213,6 +222,53 @@ pub fn strip_bm25_fillers(query: &str) -> String {
     } else {
         kept.join(" ")
     }
+}
+
+/// Drop English stopwords from the BM25 leg of a natural-language query.
+///
+/// The code analyzer keeps a whole word even when it is a stopword (an
+/// identifier may be called `to` or `is`), so "to the" in a paraphrase query
+/// matches ordinary prose. With min-max weighted fusion the best such match
+/// then receives the full BM25 weight on stopwords alone and can outrank the
+/// file the encoder clearly prefers. Code-like tokens are kept, and a query
+/// with nothing but stopwords is returned unchanged, so looking up an
+/// identifier named `to` still works.
+pub fn strip_bm25_stopwords(query: &str) -> std::borrow::Cow<'_, str> {
+    let mut dropped = false;
+    let kept: Vec<&str> = query
+        .split_whitespace()
+        .filter(|tok| {
+            if is_code_token(tok) {
+                return true;
+            }
+            let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let stop = !trimmed.is_empty()
+                && crate::tokenizer::is_stopword(&trimmed.to_lowercase());
+            dropped |= stop;
+            !stop
+        })
+        .collect();
+    if !dropped || kept.iter().all(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).is_empty()) {
+        std::borrow::Cow::Borrowed(query)
+    } else {
+        std::borrow::Cow::Owned(kept.join(" "))
+    }
+}
+
+/// The query text the BM25 leg searches: `effective_query` after the
+/// optional filler and stopword filters.
+#[cfg(feature = "semantic")]
+fn bm25_leg<'a>(effective_query: &'a str, opts: &SearchOpts) -> std::borrow::Cow<'a, str> {
+    let mut q = std::borrow::Cow::Borrowed(effective_query);
+    if opts.filter_bm25_fillers {
+        q = std::borrow::Cow::Owned(strip_bm25_fillers(&q));
+    }
+    if opts.drop_query_stopwords {
+        if let std::borrow::Cow::Owned(s) = strip_bm25_stopwords(&q) {
+            q = std::borrow::Cow::Owned(s);
+        }
+    }
+    q
 }
 
 fn extract_symbol_terms(query: &str) -> Vec<&str> {
@@ -1693,13 +1749,8 @@ pub fn run_ranked_scoped(
     } else {
         query
     };
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(effective_query);
-        bm25_query_owned.as_str()
-    } else {
-        effective_query
-    };
+    let bm25_query_owned = bm25_leg(effective_query, opts);
+    let bm25_query: &str = &bm25_query_owned;
     let apply_boost = opts.symbol_boost.is_finite()
         && opts.symbol_boost > 0.0
         && has_symbol_boost_terms(effective_query);
@@ -1866,13 +1917,8 @@ fn run_ranked_segmented(
     } else {
         query
     };
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(effective_query);
-        bm25_query_owned.as_str()
-    } else {
-        effective_query
-    };
+    let bm25_query_owned = bm25_leg(effective_query, opts);
+    let bm25_query: &str = &bm25_query_owned;
 
     let lexical = || {
         let t = Instant::now();
@@ -2041,6 +2087,10 @@ pub struct FusionArgs {
     /// Disable stripping GitHub issue/PR template boilerplate from long queries (ranked modes only).
     #[arg(long)]
     pub no_clean_query_boilerplate: bool,
+    /// Keep English stopwords in the BM25 leg of natural-language queries
+    /// (by default they are dropped there; the encoder always sees them).
+    #[arg(long)]
+    pub keep_query_stopwords: bool,
     /// IVF lists to probe (0 = auto). Encoder retrieval uses the same
     /// inverted-file cluster postings as stored in `ivf.bin`.
     #[arg(long, default_value_t = 0)]
@@ -2059,6 +2109,10 @@ impl Default for SearchOpts {
     /// weighted fusion (alpha 0.25), two-pass per-file diversity cap (1/file
     /// with backfill), exact AST symbol/file-stem boost (0.06), multi-chunk
     /// file corroboration (0.05), and unrequested boilerplate demotion.
+    /// Stopwords are dropped from the BM25 leg of natural-language queries:
+    /// on the OSS-issue benchmark this raised full-issue R@20 by +0.037
+    /// (paired 95% CI [+0.012, +0.068]) and halved p95 latency, with no
+    /// significant change on titles, identifiers or the replay sets.
     fn default() -> Self {
         Self {
             mode: RankMode::Hybrid,
@@ -2072,6 +2126,7 @@ impl Default for SearchOpts {
             ann_ef: crate::hnsw::DEFAULT_EF,
             exact_vectors: false,
             filter_bm25_fillers: false,
+            drop_query_stopwords: true,
             max_per_file: 1,
             symbol_boost: 0.06,
             path_boost: 0.0,
@@ -2101,6 +2156,7 @@ impl FusionArgs {
             ann_ef: self.ann_ef,
             exact_vectors: self.exact_vectors,
             filter_bm25_fillers: false,
+            drop_query_stopwords: !self.keep_query_stopwords,
             max_per_file: self.max_per_file,
             symbol_boost: self.symbol_boost,
             path_boost: 0.0,
@@ -2119,6 +2175,21 @@ mod tests {
     #[test]
     fn filler_list_is_strictly_sorted() {
         assert!(BM25_AGENT_FILLERS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn strip_bm25_stopwords_drops_prose_stopwords_and_keeps_code() {
+        assert_eq!(strip_bm25_stopwords("painting pixels to the screen"), "painting pixels screen");
+        assert_eq!(strip_bm25_stopwords("The parser is slow"), "parser slow");
+        // Code-like tokens survive even when their text is a stopword.
+        assert_eq!(strip_bm25_stopwords("where is() called on the socket"), "where is() called socket");
+        assert_eq!(strip_bm25_stopwords("`to` conversion of a date"), "`to` conversion date");
+        assert_eq!(strip_bm25_stopwords("self.to in it"), "self.to");
+        // Nothing but stopwords: unchanged, so an identifier called `to` is findable.
+        assert_eq!(strip_bm25_stopwords("to"), "to");
+        assert_eq!(strip_bm25_stopwords("is it on"), "is it on");
+        // No stopwords: borrowed, untouched (including spacing).
+        assert!(matches!(strip_bm25_stopwords("parse  toml"), std::borrow::Cow::Borrowed("parse  toml")));
     }
 
     #[test]

@@ -9,6 +9,11 @@ const STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
+/// True for a word on the analyzer's English stopword list.
+pub fn is_stopword(token: &str) -> bool {
+    STOPWORDS.contains(&token)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Tokenizer {
     remove_stopwords: bool,

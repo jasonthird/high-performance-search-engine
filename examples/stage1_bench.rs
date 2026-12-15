@@ -65,6 +65,10 @@ fn main() -> anyhow::Result<()> {
     let run_fusion = std::env::args().any(|a| a == "--fusion-bench")
         || std::env::var_os("HIPS_BENCH_FUSION")
             .is_some_and(|v| !v.is_empty() && v != "0");
+    // Production defaults with and without stopwords on the BM25 query leg.
+    let run_stopq = std::env::args().any(|a| a == "--stopq")
+        || std::env::var_os("HIPS_BENCH_STOPQ")
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
     let mut build_opts = BuildOpts::default();
     build_opts.quiet = true;
@@ -204,6 +208,11 @@ fn main() -> anyhow::Result<()> {
                         map.entry(name.to_owned()).or_insert_with(|| empty.clone());
                     }
                 }
+                if run_stopq {
+                    for name in ["prod_defaults", "stopq"] {
+                        map.entry(name.to_owned()).or_insert_with(|| empty.clone());
+                    }
+                }
                 if run_fusion {
                     for name in [
                         "prod_defaults",
@@ -314,7 +323,7 @@ fn main() -> anyhow::Result<()> {
                 "hybrid_exact": hybrid_exact,
             });
 
-            if run_ablations || run_s15 || run_fusion {
+            if run_ablations || run_s15 || run_fusion || run_stopq {
                 let b = base_opt(RankMode::Hybrid, false);
                 let prod = SearchOpts { pq: PqMode::Off, ..SearchOpts::default() };
                 let map = entry.as_object_mut().unwrap();
@@ -371,6 +380,17 @@ fn main() -> anyhow::Result<()> {
                         ("prod_defaults", prod),
                     ];
                     for &(name, opts) in s15 {
+                        if !map.contains_key(name) {
+                            map.insert(name.to_owned(), run_opts(opts)?);
+                        }
+                    }
+                }
+                if run_stopq {
+                    let svars: &[(&str, SearchOpts)] = &[
+                        ("prod_defaults", SearchOpts { drop_query_stopwords: false, ..prod }),
+                        ("stopq", SearchOpts { drop_query_stopwords: true, ..prod }),
+                    ];
+                    for &(name, opts) in svars {
                         if !map.contains_key(name) {
                             map.insert(name.to_owned(), run_opts(opts)?);
                         }

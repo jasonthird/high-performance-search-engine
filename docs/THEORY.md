@@ -573,7 +573,20 @@ score = alpha * normalized_bm25 + (1 - alpha) * cosine
 ```
 
 BM25 is min-max normalized over the candidate union, with lexical misses
-remaining zero. Cosine is already in [-1, 1]. Normalized RRF remains available
+remaining zero. Min-max is relative: the best lexical match gets 1.0 however
+weak it is in absolute terms. The code analyzer keeps whole words even when
+they are stopwords (an identifier may be called `to`), so on a paraphrase
+query whose only lexical overlap is "to the" the best stopword match would
+take the full BM25 weight. The BM25 leg therefore drops English stopwords
+from natural-language queries (`strip_bm25_stopwords`: code-like tokens such
+as `is()`, `self.to` or backticked names are kept, and a query of nothing
+but stopwords is left as is); the encoder still sees the full query.
+`--keep-query-stopwords` turns this off. Measured against the previous
+defaults (paired bootstrap, 95% CI): full-issue queries on the OSS-issue set
+R@20 +0.037 [+0.012, +0.068], MRR +0.011 [-0.011, +0.034]; issue titles,
+identifier queries, the real-usage replay and the usage-commit set showed no
+significant change; OSS p95 BM25+fusion latency fell from 5.96 to 2.99 ms
+(stopwords have the longest posting lists). Cosine is already in [-1, 1]. Normalized RRF remains available
 via `--fusion rrf` (equal `0.5 / 0.5` weights) and `--fusion weighted-rrf`
 (using `--alpha` for BM25 and `1 - alpha` for semantic), scaled by `(rrf_k + 1)`
 onto `[0, 1]` with default `rrf_k = 60` (Cormack, Clarke & Buettcher, SIGIR 2009)
