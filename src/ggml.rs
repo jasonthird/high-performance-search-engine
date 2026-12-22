@@ -326,6 +326,28 @@ unsafe extern "C" fn log_callback(level: g::ggml_log_level, text: *const std::ff
 /// graph; `MAX_QUERY_SEQ` is a multiple of it.
 const QUERY_PAD: usize = 32;
 
+/// Frees a ggml context when dropped (null is ignored).
+struct ContextGuard(*mut g::ggml_context);
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { g::ggml_free(self.0) };
+        }
+    }
+}
+
+/// Frees backends that no engine has taken over yet.
+struct BackendsGuard(Vec<g::ggml_backend_t>);
+
+impl Drop for BackendsGuard {
+    fn drop(&mut self) {
+        for &backend in &self.0 {
+            unsafe { g::ggml_backend_free(backend) };
+        }
+    }
+}
+
 impl Engine {
     pub fn load(path: &Path, opts: &EngineOptions) -> Result<(Self, Vocab)> {
         unsafe {
@@ -337,11 +359,14 @@ impl Engine {
         // laid out in a context of ours so gate and up can be fused.
         let mut meta_ctx: *mut g::ggml_context = ptr::null_mut();
         let gguf = Gguf::open(path, Some(&mut meta_ctx))?;
+        // Owned from here on, so every early return below frees it.
+        let meta = ContextGuard(meta_ctx);
         ensure!(!meta_ctx.is_null(), "GGUF tensor context was not created");
         let hp = gguf.hparams()?;
         let vocab = gguf.vocab()?;
 
-        let mut backends = Vec::new();
+        // Freed on any early return until the engine takes them over.
+        let mut backends = BackendsGuard(Vec::new());
         let mut device = String::from("cpu");
         if opts.gpu {
             let dev = unsafe { g::ggml_backend_dev_by_type(g::GGML_BACKEND_DEVICE_TYPE_GPU) };
@@ -351,7 +376,7 @@ impl Engine {
                     let name = unsafe { CStr::from_ptr(g::ggml_backend_dev_name(dev)) }.to_string_lossy();
                     let desc = unsafe { CStr::from_ptr(g::ggml_backend_dev_description(dev)) }.to_string_lossy();
                     device = format!("{name} ({desc})");
-                    backends.push(backend);
+                    backends.0.push(backend);
                 }
             }
         }
@@ -361,7 +386,8 @@ impl Engine {
         let cpu = unsafe { g::ggml_backend_dev_init(cpu_dev, ptr::null()) };
         ensure!(!cpu.is_null(), "ggml CPU backend failed to initialize");
         unsafe { g::ggml_backend_cpu_set_n_threads(cpu, opts.threads.max(1) as i32) };
-        backends.push(cpu);
+        backends.0.push(cpu);
+        let backends = std::mem::take(&mut backends.0);
 
         let mut engine = Self {
             hp,
@@ -383,7 +409,7 @@ impl Engine {
         // Dropping `engine` on any error below frees whatever was created.
         let t_weights = std::time::Instant::now();
         engine.create_weights(meta_ctx, path, &gguf)?;
-        unsafe { g::ggml_free(meta_ctx) };
+        drop(meta);
         if profiling() {
             let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
             eprintln!(
@@ -560,7 +586,10 @@ impl Engine {
             }
             unsafe { g::ggml_backend_sched_reset(self.sched) };
             let built = unsafe { self.build_graph(l, ns, n_embd, n_head, hd, cls_only) }?;
-            ensure!(unsafe { g::ggml_backend_sched_alloc_graph(self.sched, built.gf) }, "ggml could not allocate the graph");
+            if !unsafe { g::ggml_backend_sched_alloc_graph(self.sched, built.gf) } {
+                unsafe { g::ggml_free(built.ctx) };
+                anyhow::bail!("ggml could not allocate the graph");
+            }
             self.cache = Some(built);
         }
         let t_alloc = std::time::Instant::now();

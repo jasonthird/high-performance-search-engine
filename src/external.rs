@@ -79,8 +79,14 @@ pub fn build_index_external(
 ) -> anyhow::Result<ExternalStats> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create index directory {}", out_dir.display()))?;
-    let shard_dir = out_dir.join("shards.tmp");
-    fs::create_dir_all(&shard_dir).context("failed to create shard directory")?;
+    // Spilled shards can be gigabytes each. A private directory per build
+    // (never shared with a concurrent build) that is removed on every exit
+    // path, a malformed line or a read error included.
+    let shard_tmp = tempfile::Builder::new()
+        .prefix("shards.")
+        .tempdir_in(out_dir)
+        .context("failed to create shard directory")?;
+    let shard_dir = shard_tmp.path().to_path_buf();
 
     let tokenizer = Tokenizer::new(remove_stopwords);
     let interner = Interner::new();
@@ -89,10 +95,9 @@ pub fn build_index_external(
     // docs.bin is written as documents stream past; only offsets and
     // lengths stay in memory (8 bytes per document).
     let docs_path = out_dir.join(storage::DOCS_FILE);
-    let mut docs_writer = BufWriter::new(
-        File::create(&docs_path)
-            .with_context(|| format!("failed to create {}", docs_path.display()))?,
-    );
+    // Staged next to the live files and installed together at the end, so
+    // a failed build leaves the previous index intact.
+    let mut docs_writer = storage::AtomicFile::create(&docs_path)?;
     let mut doc_offsets: Vec<u64> = vec![0];
     let mut doc_lens: Vec<u32> = Vec::new();
     let mut id_hashes: Vec<u64> = Vec::new();
@@ -220,10 +225,6 @@ pub fn build_index_external(
         }
     }
     spill(&mut pending, &mut num_shards)?;
-    docs_writer.flush().context("failed to flush docs")?;
-    drop(docs_writer);
-    storage::write_ids_file(out_dir, id_hashes.into_iter())?;
-    storage::write_hashes_file(out_dir, content_hashes.into_iter())?;
 
     let num_docs = doc_lens.len();
     let total_len: u64 = doc_lens.iter().map(|&l| l as u64).sum();
@@ -241,11 +242,7 @@ pub fn build_index_external(
     let num_terms = names.len();
 
     let postings_path = out_dir.join(storage::POSTINGS_FILE);
-    let mut postings_writer = BufWriter::with_capacity(
-        1 << 20,
-        File::create(&postings_path)
-            .with_context(|| format!("failed to create {}", postings_path.display()))?,
-    );
+    let mut postings_writer = storage::AtomicFile::with_capacity(1 << 20, &postings_path)?;
 
     let mut readers: Vec<ShardReader> = (0..num_shards)
         .map(|i| ShardReader::open(&shard_dir.join(format!("shard-{i:05}.bin"))))
@@ -318,12 +315,8 @@ pub fn build_index_external(
             block_min_lens.extend_from_slice(min_lens);
         }
     }
-    postings_writer
-        .flush()
-        .context("failed to flush postings")?;
-    drop(postings_writer);
     drop(readers);
-    fs::remove_dir_all(&shard_dir).ok();
+    drop(shard_tmp);
 
     // Dictionary: front-coded in name order, with a rank -> slot
     // indirection (slots are first-seen term order).
@@ -352,9 +345,12 @@ pub fn build_index_external(
         block_min_lens,
         block_byte_offsets,
     };
-    let meta_size = storage::write_meta(&meta, (&dict_groups, &dict_bytes), out_dir)?;
-    let index_bytes =
-        meta_size + fs::metadata(&postings_path)?.len() + fs::metadata(&docs_path)?.len();
+    let docs_size = docs_writer.commit().context("failed to write docs")?;
+    let postings_size = postings_writer.commit().context("failed to write postings")?;
+    storage::write_ids_file(out_dir, id_hashes.into_iter())?;
+    storage::write_hashes_file(out_dir, content_hashes.into_iter())?;
+    let meta_size = storage::write_meta(&meta, None, (&dict_groups, &dict_bytes), out_dir)?;
+    let index_bytes = meta_size + postings_size + docs_size;
 
     Ok(ExternalStats {
         num_docs,

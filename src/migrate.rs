@@ -155,7 +155,7 @@ pub fn migrate_v3_to_v4(dir: &Path) -> anyhow::Result<usize> {
         block_byte_offsets,
     };
     drop(meta); // release the mapping before overwriting the file
-    storage::write_meta(&sections, (&dict_groups, &dict_bytes), dir)
+    storage::write_meta(&sections, None, (&dict_groups, &dict_bytes), dir)
         .context("failed to write v4 metadata")?;
     Ok(num_terms)
 }

@@ -78,8 +78,8 @@ enum Command {
         /// Document reordering strategy (doc_id assignment for compression).
         #[arg(long, value_enum, default_value_t = ReorderArg::None)]
         reorder: ReorderArg,
-        /// BM25F-lite title boost: each title occurrence of a term counts
-        /// as this many occurrences (1 = no boost).
+        /// Weight of title terms (1 = no extra weight). With --code this
+        /// applies to the path, parent and symbol fields of BM25F.
         #[arg(long, default_value_t = 2)]
         title_weight: u32,
         /// External (sharded, spill-to-disk) build for corpora larger than
@@ -117,7 +117,7 @@ enum Command {
         /// download, seconds instead of minutes).
         #[arg(long)]
         lexical: bool,
-        /// BM25F-lite title boost; the title is `path::declaration`.
+        /// BM25F weight for each of path, parent and symbol (body weight 1).
         #[arg(long, default_value_t = 2)]
         title_weight: u32,
         /// IVF cluster count (0 = ~2\u{221a}N).
@@ -204,9 +204,10 @@ enum Command {
         url: Option<String>,
         /// Ranking mode: embedding-first hybrid (default: encoder over all
         /// vectors + BM25 helper), lexical BM25, BM25-then-rerank, or
-        /// encoder-only. Hybrid falls back to BM25 (with a note) when the
+        /// encoder-only. Use lambdamart for learned hybrid reranking (top 50).
+        /// Hybrid falls back to BM25 (with a note) when the
         /// index has no embeddings or encoder initialization fails. Explicit
-        /// semantic/rerank modes fail if semantic execution is unavailable.
+        /// semantic/rerank/lambdamart modes fail if semantic execution is unavailable.
         #[arg(long, value_enum, default_value_t = RankMode::Hybrid)]
         mode: RankMode,
         /// Also accepted as an alias for `--mode hybrid`.
@@ -332,7 +333,7 @@ enum Command {
         /// Idle seconds before the encoder is unloaded to free memory.
         #[arg(long, default_value_t = crate::daemon::DEFAULT_UNLOAD_SECS)]
         unload_secs: u64,
-        /// BM25F-lite title boost (used when the index is first created).
+        /// BM25F weight for path, parent and symbol when creating the index.
         #[arg(long, default_value_t = 2)]
         title_weight: u32,
         /// Stop the running watcher for `--root` instead of starting one.
@@ -728,25 +729,29 @@ fn cmd_index(
         let lens: Vec<u32> = index.docs().iter().map(|d| d.doc_len).collect();
         cmd_write_embeddings(out, &texts, &lens, ivf_clusters)?;
     } else {
-        // Rebuilding in place renumbers doc_ids; vector sidecars from a
-        // previous --embed build would map stale rows onto the new ids
-        // (undetectably when the doc count happens to match). Remove them
-        // rather than serve wrong scores; `embed` recreates them.
-        let mut removed = Vec::new();
-        for name in ["embeddings.bin", "ivf.bin", "pq.bin", "keys.bin"] {
-            if fs::remove_file(out.join(name)).is_ok() {
-                removed.push(name);
-            }
-        }
-        if !removed.is_empty() {
-            println!(
-                "removed stale vector sidecars from previous embedded build: {} \
-                 (rerun with --embed to rebuild them)",
-                removed.join(", ")
-            );
-        }
+        remove_stale_vector_sidecars(out);
     }
     Ok(())
+}
+
+/// Rebuilding an index in place renumbers doc_ids; vector sidecars from a
+/// previous --embed build would map stale rows onto the new ids
+/// (undetectably when the doc count happens to match). Remove them rather
+/// than serve wrong scores; `embed` recreates them.
+fn remove_stale_vector_sidecars(out: &Path) {
+    let mut removed = Vec::new();
+    for name in ["embeddings.bin", "ivf.bin", "pq.bin", "keys.bin"] {
+        if fs::remove_file(out.join(name)).is_ok() {
+            removed.push(name);
+        }
+    }
+    if !removed.is_empty() {
+        println!(
+            "removed stale vector sidecars from previous embedded build: {} \
+             (rerun with --embed to rebuild them)",
+            removed.join(", ")
+        );
+    }
 }
 
 fn cmd_index_external(input: &Path, out: &Path, title_weight: u32) -> anyhow::Result<()> {
@@ -777,6 +782,7 @@ fn cmd_index_external(input: &Path, out: &Path, title_weight: u32) -> anyhow::Re
             external::DEFAULT_SPILL_BUDGET,
         )?
     };
+    remove_stale_vector_sidecars(out);
     println!(
         "indexed {} docs, {} terms, {} postings in {:.2}s (external build)",
         stats.num_docs,
@@ -1335,8 +1341,15 @@ fn cmd_watch(
     stop: bool,
 ) -> anyhow::Result<()> {
     if stop {
-        let index_dir = crate::codeindex::default_index_dir(root);
-        if crate::daemon::stop_watcher(&index_dir) {
+        // A watcher started for exactly this root wins; otherwise fall back
+        // to the enclosing project, which is how session watchers are keyed
+        // (see `daemon::session_start`).
+        let exact = crate::codeindex::default_index_dir(root);
+        let stopped = crate::daemon::stop_watcher(&exact)
+            || crate::daemon::project_root(root)
+                .map(|project| crate::codeindex::default_index_dir(&project))
+                .is_some_and(|dir| dir != exact && crate::daemon::stop_watcher(&dir));
+        if stopped {
             println!("stopping the watcher for {}", root.display());
         } else {
             println!("no watcher running for {}", root.display());
@@ -2004,7 +2017,7 @@ fn cmd_repl(index_dir: &Path, top_k: usize, url_template: Option<&str>) -> anyho
         let query = line.trim();
 
         if let Some(rest) = query.strip_prefix("\\bench") {
-            let n: usize = rest.trim().parse().unwrap_or(1000);
+            let n: usize = rest.trim().parse().unwrap_or(1000).max(1);
             if last_query.is_empty() {
                 println!("(run a query first, then \\bench N)");
             } else {
@@ -2128,7 +2141,7 @@ fn bench_one(index: &searcher::AnyIndex, query: &str, top_k: usize, n: usize) {
         samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     let total = wall.elapsed().as_secs_f64();
-    samples.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    samples.sort_unstable_by(|a, b| a.total_cmp(b));
     let pct = |p: f64| samples[((p * n as f64) as usize).min(n - 1)];
     let mean = samples.iter().sum::<f64>() / n as f64;
     println!(

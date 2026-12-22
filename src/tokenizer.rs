@@ -188,7 +188,10 @@ impl Tokenizer {
     fn emit_ident(&self, span: &str, f: &mut impl FnMut(&str)) {
         let full = span.to_lowercase();
         // Never drop the original identifier: exact-name BM25 depends on it.
-        if !full.is_empty() {
+        // The one exception is a stopword (`the`, `to`): prose words in
+        // comments and docs reach here as single-segment identifiers, and a
+        // compound identifier can never equal a stopword.
+        if !full.is_empty() && !(self.remove_stopwords && STOPWORDS.contains(&full.as_str())) {
             f(&full);
         }
         for dotted in span.split('.') {

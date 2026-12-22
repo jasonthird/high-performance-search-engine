@@ -266,7 +266,8 @@ mod experiment {
         let query_encoder = Embedder::load_for(EmbedUse::Query)?;
         let full_load_ms = t.elapsed().as_secs_f64() * 1000.0;
         std::fs::create_dir_all(cache_dir)?;
-        let mut cache = EmbedCache::load(cache_dir, CODERANK_DIM);
+        let (recipe, default_recipe) = high_performance_search_engine::embedder::embedding_recipe()?;
+        let mut cache = EmbedCache::load(cache_dir, CODERANK_DIM, recipe, default_recipe);
         let stdout = std::io::stdout();
         let mut output = stdout.lock();
         for line in std::io::stdin().lock().lines() {

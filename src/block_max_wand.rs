@@ -25,6 +25,7 @@ use std::collections::BinaryHeap;
 
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::bm25;
 use crate::indexer::SearchableIndex;
 use crate::postings::TermPostings;
@@ -234,8 +235,13 @@ impl<'a> Cursor<'a> {
             .tf_at(self.block, self.pos - self.term.block_start(self.block))
     }
 
-    pub(crate) fn idf(&self) -> f32 {
-        self.term.idf
+    pub(crate) fn contribution(&self, doc_len: u32) -> f32 {
+        let tf = self.current_tf();
+        if let Some(fields) = &self.term.fields {
+            fields.score(self.term.idf, self.current_doc, tf, doc_len)
+        } else {
+            crate::bm25::term_contribution(self.term.idf, tf, doc_len, self.term.avg_doc_len)
+        }
     }
 
     /// Move to the next posting (after the current one was scored).
@@ -335,7 +341,6 @@ pub fn search<I: SearchableIndex + ?Sized>(
         return (Vec::new(), stats);
     }
 
-    let avg_doc_len = index.avg_doc_len();
     let mut top_k = TopK::new(k);
 
     loop {
@@ -415,12 +420,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
                 let mut score = 0.0f64;
                 for cursor in &mut cursors {
                     if cursor.doc_id() == pivot_doc {
-                        score += bm25::term_contribution(
-                            cursor.term.idf,
-                            cursor.current_tf(),
-                            doc_len,
-                            avg_doc_len,
-                        ) as f64;
+                        score += cursor.contribution(doc_len) as f64;
                         cursor.next(&mut stats);
                     }
                 }

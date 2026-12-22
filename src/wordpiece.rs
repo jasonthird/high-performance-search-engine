@@ -204,7 +204,9 @@ fn normalize(text: &str) -> Vec<char> {
 }
 
 fn is_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r') || c.is_separator_space()
+    // BERT's `_is_whitespace` (and HF's `char::is_whitespace`) also count
+    // U+2028/U+2029, which are separators but not `Zs`.
+    c.is_whitespace() || c.is_separator_space()
 }
 
 fn is_control(c: char) -> bool {

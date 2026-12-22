@@ -192,6 +192,6 @@ fn bodyless_module_and_type_one_liners_merge_into_runs() {
     assert!(one_liners <= 1, "{:?}", chunks.iter().map(|c| c.id()).collect::<Vec<_>>());
     // Runs are capped, so the 30 modules take two chunks, not one or thirty.
     let module_chunks = chunks.iter().filter(|c| c.kind.as_deref() == Some("module")).count();
-    assert!(module_chunks >= 2 && module_chunks <= 3, "{module_chunks}");
+    assert!((2..=3).contains(&module_chunks), "{module_chunks}");
     assert!(chunks.iter().any(|c| c.name.as_deref() == Some("real")));
 }

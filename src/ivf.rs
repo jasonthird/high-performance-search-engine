@@ -13,7 +13,7 @@
 //! ```
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
@@ -336,10 +336,7 @@ pub fn write_with_centroids(
         .map(|p| PostingList::build(p, n, doc_lens, block_size))
         .collect();
 
-    let path = dir.join(IVF_FILE);
-    let mut w = BufWriter::new(
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = crate::storage::AtomicFile::create(&dir.join(IVF_FILE))?;
     w.write_all(MAGIC)?;
     w.write_all(&VERSION.to_le_bytes())?;
     w.write_all(&(n as u32).to_le_bytes())?;
@@ -418,9 +415,7 @@ pub fn write_with_centroids(
         w.write_all(&x.to_le_bytes())?;
     }
     w.write_all(&postings_bytes)?;
-    w.flush()?;
-    drop(w);
-    Ok(std::fs::metadata(&path)?.len())
+    w.commit()
 }
 
 /// Spherical k-means. Deterministic LCG init (no rand crate).

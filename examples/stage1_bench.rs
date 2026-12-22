@@ -65,6 +65,9 @@ fn main() -> anyhow::Result<()> {
     let run_fusion = std::env::args().any(|a| a == "--fusion-bench")
         || std::env::var_os("HIPS_BENCH_FUSION")
             .is_some_and(|v| !v.is_empty() && v != "0");
+    let run_ltr_trace = std::env::args().any(|a| a == "--ltr-trace")
+        || std::env::var_os("HIPS_BENCH_LTR_TRACE")
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
     let mut build_opts = BuildOpts::default();
     build_opts.quiet = true;
@@ -105,32 +108,32 @@ fn main() -> anyhow::Result<()> {
         // any populated index or writer.lock.
         let shared_cache = cache_dir.join("embcache.bin");
         let local_cache = index_dir.join("embcache.bin");
-        let moved_cache = if cache_dir != index_dir && shared_cache.exists() && !local_cache.exists()
-        {
+        if cache_dir != index_dir && shared_cache.exists() {
+            // A local copy can only be a leftover from an aborted run; the
+            // shared cache is the up-to-date one, so it wins (renaming the
+            // leftover back afterwards would overwrite the shared cache).
+            let _ = std::fs::remove_file(&local_cache);
             std::fs::rename(&shared_cache, &local_cache)?;
-            true
-        } else {
-            false
-        };
-
-        let idxer = match indexer.as_mut() {
-            Some(existing) => {
-                existing.retarget(&root, &index_dir)?;
-                existing
-            }
-            None => {
-                let fresh = RepoIndexer::new(&root, &index_dir, build_opts.clone())?;
-                fresh.preload_embedder()?;
-                indexer.insert(fresh)
-            }
-        };
+        }
 
         let t_index = Instant::now();
-        let build_res = idxer.build();
-        // Always return updated embcache.bin to cache_dir, even if build fails.
+        let build_res = (|| {
+            let idxer = match indexer.as_mut() {
+                Some(existing) => {
+                    existing.retarget(&root, &index_dir)?;
+                    existing
+                }
+                None => {
+                    let fresh = RepoIndexer::new(&root, &index_dir, build_opts.clone())?;
+                    fresh.preload_embedder()?;
+                    indexer.insert(fresh)
+                }
+            };
+            idxer.build()
+        })();
+        // Always return updated embcache.bin to cache_dir, even if setup or
+        // the build failed.
         if cache_dir != index_dir && local_cache.exists() {
-            let _ = std::fs::rename(&local_cache, &shared_cache);
-        } else if moved_cache && !shared_cache.exists() && local_cache.exists() {
             let _ = std::fs::rename(&local_cache, &shared_cache);
         }
         let manifest = build_res?;
@@ -144,7 +147,7 @@ fn main() -> anyhow::Result<()> {
             .count();
 
         let index = AnyIndex::open(&index_dir)?;
-        let embedder = idxer.embedder()?;
+        let embedder = indexer.as_ref().expect("set up before the build").embedder()?;
 
         let mut results = Vec::with_capacity(queries.len());
         for item in queries {
@@ -157,10 +160,7 @@ fn main() -> anyhow::Result<()> {
                 .map(|v| v as usize)
                 .unwrap_or(pool_depth);
 
-            let scope = match path_glob {
-                Some(glob) => Some(index.scope_for_glob(glob).0),
-                None => None,
-            };
+            let scope = path_glob.map(|glob| index.scope_for_glob(glob).0);
             let scope_matched = scope.as_ref().map(|s| s.matched());
 
             // Mirror MCP empty-scope short-circuit (src/mcp.rs:582).
@@ -217,6 +217,21 @@ fn main() -> anyhow::Result<()> {
                     ] {
                         map.entry(name.to_owned()).or_insert_with(|| empty.clone());
                     }
+                }
+                if run_ltr_trace {
+                    let ltr_depth = high_performance_search_engine::ltr::LTR_DEFAULT_POOL_DEPTH;
+                    map.entry("prod_defaults".to_owned()).or_insert_with(|| empty.clone());
+                    let empty_trace = |pool_kind: String| {
+                        serde_json::json!({
+                            "version": high_performance_search_engine::ltr::LTR_FEATURE_VERSION,
+                            "pool_kind": pool_kind,
+                            "rows": [],
+                            "overflow": [],
+                            "extract_ms": 0.0,
+                        })
+                    };
+                    map.insert("ltr_prod50".to_owned(), empty_trace(format!("prod_{ltr_depth}")));
+                    map.insert("ltr_union".to_owned(), empty_trace(format!("prod_{ltr_depth}_u_rrf_30")));
                 }
                 results.push(entry);
                 continue;
@@ -314,7 +329,7 @@ fn main() -> anyhow::Result<()> {
                 "hybrid_exact": hybrid_exact,
             });
 
-            if run_ablations || run_s15 || run_fusion {
+            if run_ablations || run_s15 || run_fusion || run_ltr_trace {
                 let b = base_opt(RankMode::Hybrid, false);
                 let prod = SearchOpts { pq: PqMode::Off, ..SearchOpts::default() };
                 let map = entry.as_object_mut().unwrap();
@@ -393,27 +408,68 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                if run_ltr_trace {
+                    if !map.contains_key("prod_defaults") {
+                        map.insert("prod_defaults".to_owned(), run_opts(prod)?);
+                    }
+                    let active_vec = qvec_clean.as_deref().unwrap_or(&qvec);
+                    let ltr_depth = high_performance_search_engine::ltr::LTR_DEFAULT_POOL_DEPTH;
+                    let tr_prod = query::run_ltr_trace_scoped(
+                        &index,
+                        &Fixed(active_vec),
+                        qtext,
+                        q_depth,
+                        ltr_depth,
+                        0,
+                        &prod,
+                        scope.as_deref(),
+                    )?;
+                    let tr_union = query::run_ltr_trace_scoped(
+                        &index,
+                        &Fixed(active_vec),
+                        qtext,
+                        q_depth,
+                        ltr_depth,
+                        30,
+                        &prod,
+                        scope.as_deref(),
+                    )?;
+                    map.insert("ltr_prod50".to_owned(), serde_json::to_value(&tr_prod)?);
+                    map.insert("ltr_union".to_owned(), serde_json::to_value(&tr_union)?);
+                }
             }
 
             results.push(entry);
         }
 
-        writeln!(
-            stdout,
-            "{}",
-            serde_json::json!({
-                "task": task,
-                "num_docs": manifest.num_docs,
-                "num_files": manifest.num_files,
-                "refs_total": refs.len(),
-                "refs_indexed": refs_indexed,
-                "encoded": manifest.encoded,
-                "cached": manifest.cached,
-                "index_ms": index_ms,
-                "chunker": manifest.chunker,
-                "results": results,
-            })
-        )?;
+        let mut payload = serde_json::json!({
+            "task": task,
+            "num_docs": manifest.num_docs,
+            "num_files": manifest.num_files,
+            "refs_total": refs.len(),
+            "refs_indexed": refs_indexed,
+            "encoded": manifest.encoded,
+            "cached": manifest.cached,
+            "index_ms": index_ms,
+            "chunker": manifest.chunker,
+            "results": results,
+        });
+        if run_ltr_trace {
+            let obj = payload.as_object_mut().unwrap();
+            obj.insert(
+                "ltr_version".to_owned(),
+                serde_json::json!(high_performance_search_engine::ltr::LTR_FEATURE_VERSION),
+            );
+            obj.insert(
+                "ltr_feature_names".to_owned(),
+                serde_json::json!(high_performance_search_engine::ltr::FEATURE_NAMES.as_slice()),
+            );
+            obj.insert(
+                "ltr_monotone_constraints".to_owned(),
+                serde_json::json!(high_performance_search_engine::ltr::MONOTONE_CONSTRAINTS.as_slice()),
+            );
+        }
+        writeln!(stdout, "{payload}")?;
         stdout.flush()?;
     }
     Ok(())

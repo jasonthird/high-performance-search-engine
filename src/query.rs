@@ -83,6 +83,9 @@ pub enum RankMode {
     Bm25,
     /// Encoder retrieves over all vectors; BM25 is a helper on the same doc_ids.
     Hybrid,
+    /// Hybrid candidates reranked by the bundled LambdaMART model (top 50).
+    #[value(name = "lambdamart")]
+    LambdaMart,
     /// Old retrieve-then-rerank: cosine only on BM25 candidates.
     Rerank,
     Semantic,
@@ -262,9 +265,12 @@ fn symbol_bonus_for(hit: &RankedHit, exact_terms: &[&str], boost: f32) -> f32 {
     bonus
 }
 
-#[cfg(feature = "semantic")]
 fn has_symbol_boost_terms(query: &str) -> bool {
     !extract_symbol_terms(query).is_empty()
+}
+
+fn has_path_boost_terms(query: &str) -> bool {
+    !extract_path_terms(query).is_empty()
 }
 
 /// Apply zero-cost exact AST symbol-name / file-stem boost over fused candidates
@@ -314,8 +320,11 @@ fn path_bonus_for(hit: &RankedHit, q_terms: &[&str], boost: f32) -> f32 {
     let path = crate::eval::chunk_path(&hit.id);
     let mut matched = 0usize;
     for &qt in q_terms {
+        // Query terms keep `_` (`block_max_wand`), so compare against path
+        // segments both whole (`block_max_wand`) and split on `_` (`wand`).
         let found = path
-            .split(|c: char| !c.is_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .flat_map(|seg| std::iter::once(seg).chain(seg.split('_')))
             .any(|seg| !seg.is_empty() && seg.eq_ignore_ascii_case(qt));
         if found {
             matched += 1;
@@ -404,7 +413,6 @@ fn starts_with_ignore_ascii_case(hay: &str, prefix: &str) -> bool {
 
 /// Token-bounded i18n/localization intent words and non-English language names.
 /// Strictly sorted for binary search.
-#[cfg(any(feature = "semantic", test))]
 const I18N_INTENT_TOKENS: &[&str] = &[
     "afrikaans",
     "albanian",
@@ -501,7 +509,6 @@ const I18N_INTENT_TOKENS: &[&str] = &[
     "zulu",
 ];
 
-#[cfg(any(feature = "semantic", test))]
 fn query_wants_i18n(q_low: &str) -> bool {
     q_low
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -511,18 +518,17 @@ fn query_wants_i18n(q_low: &str) -> bool {
 /// Common non-English BCP-47 primary language codes (ISO-639-1) used for
 /// translated doc trees, excluding codes that collide with common English or
 /// technical directory names (e.g. `io`, `os`, `be`, `or`, `as`, `to`, `is`,
-/// `so`, `my`, `co`). Strictly sorted for binary search.
-#[cfg(any(feature = "semantic", test))]
+/// `so`, `my`, `co`, `ml`, `ms`, `ha`, `sw`, `lb`). Strictly sorted for
+/// binary search.
 const NON_ENGLISH_LANG_CODES: &[&str] = &[
     "af", "am", "ar", "az", "bg", "bn", "bs", "ca", "cs", "cy", "da", "de", "el", "eo", "es",
-    "et", "eu", "fa", "fi", "fo", "fr", "ga", "gd", "gl", "gu", "ha", "he", "hi", "hr", "hu",
-    "hy", "id", "it", "ja", "jv", "ka", "kk", "km", "kn", "ko", "ku", "ky", "lb", "lo", "lt",
-    "lv", "mk", "ml", "mn", "mr", "ms", "mt", "nb", "ne", "nl", "nn", "no", "pa", "pl", "ps",
-    "pt", "ro", "ru", "si", "sk", "sl", "sq", "sr", "sv", "sw", "ta", "te", "tg", "th", "tk",
+    "et", "eu", "fa", "fi", "fo", "fr", "ga", "gd", "gl", "gu", "he", "hi", "hr", "hu",
+    "hy", "id", "it", "ja", "jv", "ka", "kk", "km", "kn", "ko", "ku", "ky", "lo", "lt",
+    "lv", "mk", "mn", "mr", "mt", "nb", "ne", "nl", "nn", "no", "pa", "pl", "ps",
+    "pt", "ro", "ru", "si", "sk", "sl", "sq", "sr", "sv", "ta", "te", "tg", "th", "tk",
     "tl", "tr", "ug", "uk", "ur", "uz", "vi", "yi", "yo", "zh", "zu",
 ];
 
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn is_non_english_lang_tag(tag: &str) -> bool {
     if tag.len() < 2 || tag.len() > 15 || !tag.is_ascii() {
@@ -533,14 +539,21 @@ fn is_non_english_lang_tag(tag: &str) -> bool {
         Some(p) if p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()) => p,
         _ => return false,
     };
-    let mut subtag_count = 0usize;
+    // Only BCP-47-shaped subtags: a 4-letter script (`Hans`), a 2-letter
+    // region (`BR`) or a 3-digit region (`419`). Anything else is an
+    // English compound (`es-modules`, `ms-graph`), not a locale.
+    // In order: an optional script, then an optional region.
+    let mut seen_script = false;
+    let mut seen_region = false;
     for sub in parts {
-        subtag_count += 1;
-        if subtag_count > 2
-            || sub.is_empty()
-            || sub.len() > 8
-            || !sub.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
+        let is_script = sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_region = (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()));
+        if is_script && !seen_script && !seen_region {
+            seen_script = true;
+        } else if is_region && !seen_region {
+            seen_region = true;
+        } else {
             return false;
         }
     }
@@ -556,15 +569,13 @@ fn is_non_english_lang_tag(tag: &str) -> bool {
 /// path from the doc dir (`docs/ja` and `docs/ja/guide.md`) and/or a localized
 /// filename (`README.fr.md`). Both may be present simultaneously (e.g.
 /// `docs/ja/README.fr.md`).
-#[cfg(any(feature = "semantic", test))]
-struct LocalizedMatch<'a> {
+pub(crate) struct LocalizedMatch<'a> {
     /// `(dir_prefix, path_from_dir)`, e.g. `("docs/ja", "docs/ja/guide.md")`.
     dir: Option<(&'a str, &'a str)>,
     /// Localized filename itself when `fname` carries a non-English lang tag.
     file: Option<&'a str>,
 }
 
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn localized_doc_match(path: &str) -> Option<LocalizedMatch<'_>> {
     let mut dir = None;
@@ -628,7 +639,6 @@ pub(crate) fn is_localized_doc_path(path: &str) -> bool {
 }
 
 /// True for characters that may precede a path/filename token in prose/markdown.
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn is_path_left_delim(c: char) -> bool {
     c.is_whitespace()
@@ -641,7 +651,6 @@ fn is_path_left_delim(c: char) -> bool {
 /// True for characters that may follow a path/filename token in prose/markdown
 /// (excludes opening brackets `(`, `[`, `{`, `<` so paths like `docs/ja/[guide].md`
 /// are not misread as standalone `docs/ja/` directory references).
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn is_path_right_delim(c: char) -> bool {
     c.is_whitespace()
@@ -651,7 +660,6 @@ fn is_path_right_delim(c: char) -> bool {
 /// True when `rest` begins at a valid end-of-path boundary (EOF, right
 /// delimiter, or sentence-ending punctuation like `.` / `!` / `?` followed by
 /// EOF/right delimiter — never `.bak`, `-foo`, `[slug]`, or non-ASCII filename chars).
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn at_path_end_boundary(rest: &str) -> bool {
     let mut chars = rest.chars();
@@ -666,7 +674,6 @@ fn at_path_end_boundary(rest: &str) -> bool {
 /// True when `q_low` contains exact ASCII path/filename `needle_low` bounded
 /// on the left by start/[`is_path_left_delim`] and on the right by
 /// [`at_path_end_boundary`].
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn contains_exact_path(q_low: &str, needle_low: &str) -> bool {
     if needle_low.is_empty() || !needle_low.is_ascii() || q_low.len() < needle_low.len() {
@@ -692,7 +699,6 @@ fn contains_exact_path(q_low: &str, needle_low: &str) -> bool {
 /// (e.g. `"docs/ja"` or `"docs/ja/"`), NOT a specific file underneath it
 /// (such as `"docs/ja/guide.md"`, `"docs/ja/-guide.md"`, `"docs/ja/[guide].md"`,
 /// or `"docs/ja/概要.md"`).
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn contains_standalone_dir_ref(q_low: &str, dir_low: &str) -> bool {
     if dir_low.is_empty() || !dir_low.is_ascii() || q_low.len() < dir_low.len() {
@@ -726,7 +732,6 @@ fn contains_standalone_dir_ref(q_low: &str, dir_low: &str) -> bool {
 /// filename (e.g. `README.fr.md`, including inside `docs/ja/README.fr.md`),
 /// its specific localized path (`docs/ja/guide.md`), or the localized directory
 /// itself (`docs/ja` / `docs/ja/`) without naming a different sibling file.
-#[cfg(any(feature = "semantic", test))]
 #[inline]
 fn query_mentions_localized_target(q_low: &str, m: &LocalizedMatch<'_>) -> bool {
     if let Some(fname) = m.file {
@@ -1210,21 +1215,37 @@ pub fn strip_query_boilerplate(query: &str) -> std::borrow::Cow<'_, str> {
 #[inline]
 fn is_boilerplate_path(path: &str) -> bool {
     let fname = path.rsplit('/').next().unwrap_or(path);
-    if starts_with_ignore_ascii_case(fname, "changelog")
+    // Only documents: `src/history.py`, `pkg/license.go` and
+    // `licenseManager.java` share the prefixes but are source code.
+    let doc_like = match fname.rsplit_once('.') {
+        None => true,
+        Some((_, ext)) => ["md", "markdown", "rst", "txt", "adoc", "asciidoc", "org", "rdoc"]
+            .iter()
+            .any(|d| ext.eq_ignore_ascii_case(d)),
+    };
+    if doc_like
+        && (starts_with_ignore_ascii_case(fname, "changelog")
         || starts_with_ignore_ascii_case(fname, "changes.")
         || fname.eq_ignore_ascii_case("changes")
         || starts_with_ignore_ascii_case(fname, "history.")
         || fname.eq_ignore_ascii_case("history")
         || starts_with_ignore_ascii_case(fname, "contributing")
         || starts_with_ignore_ascii_case(fname, "license")
-        || starts_with_ignore_ascii_case(fname, "code_of_conduct")
+        || starts_with_ignore_ascii_case(fname, "code_of_conduct"))
     {
         return true;
     }
     if path.contains(".github") || path.contains(".GITHUB") {
         let low = path.to_ascii_lowercase();
-        return low.contains(".github/issue_template")
-            || low.contains(".github/pull_request_template");
+        let template_ext = match fname.rsplit_once('.') {
+            None => true,
+            Some((_, ext)) => ["md", "markdown", "yml", "yaml", "txt"]
+                .iter()
+                .any(|d| ext.eq_ignore_ascii_case(d)),
+        };
+        return template_ext
+            && (low.contains(".github/issue_template")
+                || low.contains(".github/pull_request_template"));
     }
     false
 }
@@ -1360,6 +1381,135 @@ fn compute_capped_kth_score(
     Some(scores[nth])
 }
 
+/// Shared Stage-1.5 post-processing context used identically by both
+/// `materialize_and_postprocess` and `crate::ltr::extract_ltr_trace` so scores
+/// match bit-for-bit (`to_bits()`).
+pub(crate) struct Stage15Context<'a> {
+    pub(crate) sym_terms: Vec<&'a str>,
+    pub(crate) path_terms: Vec<&'a str>,
+    pub(crate) wants_meta: bool,
+    pub(crate) q_low: String,
+    pub(crate) do_boil: bool,
+    pub(crate) do_i18n: bool,
+    pub(crate) do_sym: bool,
+    pub(crate) do_path: bool,
+    pub(crate) do_second: bool,
+    pub(crate) symbol_boost: f32,
+    pub(crate) path_boost: f32,
+    pub(crate) second_chunk_boost: f32,
+}
+
+pub(crate) struct Stage15Delta {
+    pub(crate) symbol_bonus: f32,
+    #[allow(dead_code)]
+    pub(crate) path_bonus: f32,
+    pub(crate) demotion_penalty: f32,
+    pub(crate) total_delta: f32,
+}
+
+impl<'a> Stage15Context<'a> {
+    pub(crate) fn new(
+        query: &'a str,
+        opts: &SearchOpts,
+        apply_boost: bool,
+        apply_path: bool,
+    ) -> Self {
+        let sym_terms = if apply_boost {
+            extract_symbol_terms(query)
+        } else {
+            Vec::new()
+        };
+        let path_terms = if apply_path {
+            extract_path_terms(query)
+        } else {
+            Vec::new()
+        };
+        let wants_meta = query_wants_meta(query);
+        let q_low = if opts.demote_localized_docs || opts.demote_boilerplate {
+            query.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let do_boil = opts.demote_boilerplate && !wants_meta;
+        let do_i18n =
+            opts.demote_localized_docs && query.is_ascii() && !query_wants_i18n(&q_low);
+        let do_sym = !sym_terms.is_empty();
+        let do_path = !path_terms.is_empty();
+        let do_second = opts.max_per_file == 1
+            && opts.second_chunk_boost.is_finite()
+            && opts.second_chunk_boost > 0.0;
+        Self {
+            sym_terms,
+            path_terms,
+            wants_meta,
+            q_low,
+            do_boil,
+            do_i18n,
+            do_sym,
+            do_path,
+            do_second,
+            symbol_boost: opts.symbol_boost,
+            path_boost: opts.path_boost,
+            second_chunk_boost: opts.second_chunk_boost,
+        }
+    }
+
+    pub(crate) fn from_opts(query: &'a str, opts: &SearchOpts) -> Self {
+        let has_sym = has_symbol_boost_terms(query);
+        let apply_boost = opts.symbol_boost.is_finite() && opts.symbol_boost > 0.0 && has_sym;
+        let apply_path =
+            opts.path_boost.is_finite() && opts.path_boost > 0.0 && has_path_boost_terms(query);
+        Self::new(query, opts, apply_boost, apply_path)
+    }
+
+    #[inline]
+    pub(crate) fn modifies_scores(&self) -> bool {
+        self.do_sym || self.do_path || self.do_boil || self.do_i18n || self.do_second
+    }
+
+    /// Compute the exact per-chunk Stage-1.5 additive delta in `f32` matching
+    /// production `materialize_and_postprocess` bit-for-bit.
+    #[inline]
+    pub(crate) fn chunk_delta(&self, hit: &RankedHit) -> Stage15Delta {
+        let mut delta = 0.0f32;
+        let symbol_bonus = if self.do_sym {
+            let b = symbol_bonus_for(hit, &self.sym_terms, self.symbol_boost);
+            delta += b;
+            b
+        } else {
+            0.0
+        };
+        let path_bonus = if self.do_path {
+            let b = path_bonus_for(hit, &self.path_terms, self.path_boost);
+            delta += b;
+            b
+        } else {
+            0.0
+        };
+        let path = crate::eval::chunk_path(&hit.id);
+        let is_boil = is_boilerplate_path(path);
+        let demote_boil = self.do_boil && is_boil;
+        let demote_i18n = if self.do_i18n && !(self.wants_meta && is_boil) {
+            localized_doc_match(path)
+                .is_some_and(|m| !query_mentions_localized_target(&self.q_low, &m))
+        } else {
+            false
+        };
+        let demotion_penalty = if demote_boil || demote_i18n {
+            delta -= 0.12;
+            0.12f32
+        } else {
+            0.0f32
+        };
+        Stage15Delta {
+            symbol_bonus,
+            path_bonus,
+            demotion_penalty,
+            total_delta: delta,
+        }
+    }
+}
+
 /// Materialize doc summaries and apply boosts/demotion/file-diversity with exact
 /// early stopping: since `raw_hits` is sorted descending by raw fused score and
 /// no unmaterialized hit can gain more than `max_pos_boost`, we stop reading
@@ -1378,31 +1528,10 @@ fn materialize_and_postprocess<H>(
     if top_k == 0 || raw_hits.is_empty() {
         return Vec::new();
     }
-    let sym_terms = if apply_boost {
-        extract_symbol_terms(query)
-    } else {
-        Vec::new()
-    };
-    let path_terms = if apply_path {
-        extract_path_terms(query)
-    } else {
-        Vec::new()
-    };
-    let wants_meta = query_wants_meta(query);
-    let q_low = if opts.demote_localized_docs || opts.demote_boilerplate {
-        query.to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    let do_boil = opts.demote_boilerplate && !wants_meta;
-    let do_i18n = opts.demote_localized_docs && query.is_ascii() && !query_wants_i18n(&q_low);
-    let do_sym = !sym_terms.is_empty();
-    let do_path = !path_terms.is_empty();
-    let do_second = opts.max_per_file == 1
-        && opts.second_chunk_boost.is_finite()
-        && opts.second_chunk_boost > 0.0;
+    let ctx = Stage15Context::new(query, opts, apply_boost, apply_path);
+    let do_second = ctx.do_second;
 
-    if !do_sym && !do_path && !do_boil && !do_i18n && !do_second {
+    if !ctx.modifies_scores() {
         if opts.max_per_file == 0 {
             return raw_hits.into_iter().take(top_k).map(to_ranked).collect();
         }
@@ -1437,8 +1566,8 @@ fn materialize_and_postprocess<H>(
         return primary;
     }
 
-    let max_pos_boost = (if do_sym { opts.symbol_boost } else { 0.0 })
-        + (if do_path { opts.path_boost } else { 0.0 });
+    let max_pos_boost = (if ctx.do_sym { opts.symbol_boost } else { 0.0 })
+        + (if ctx.do_path { opts.path_boost } else { 0.0 });
     let mut results = Vec::with_capacity(raw_hits.len().min(top_k.saturating_mul(2).max(32)));
     let mut threshold: Option<f32> = None;
     let mut next_check = top_k;
@@ -1453,27 +1582,9 @@ fn materialize_and_postprocess<H>(
             }
         }
         let mut hit = to_ranked(h);
-        let mut delta = 0.0f32;
-        if do_sym {
-            delta += symbol_bonus_for(&hit, &sym_terms, opts.symbol_boost);
-        }
-        if do_path {
-            delta += path_bonus_for(&hit, &path_terms, opts.path_boost);
-        }
-        let path = crate::eval::chunk_path(&hit.id);
-        let is_boil = is_boilerplate_path(path);
-        let demote_boil = do_boil && is_boil;
-        let demote_i18n = if do_i18n && !(wants_meta && is_boil) {
-            localized_doc_match(path)
-                .is_some_and(|m| !query_mentions_localized_target(&q_low, &m))
-        } else {
-            false
-        };
-        if demote_boil || demote_i18n {
-            delta -= 0.12;
-        }
-        if delta != 0.0 {
-            hit.score += delta;
+        let d = ctx.chunk_delta(&hit);
+        if d.total_delta != 0.0 {
+            hit.score += d.total_delta;
         }
         results.push(hit);
         if !do_second && results.len() >= next_check {
@@ -1538,6 +1649,7 @@ fn materialize_and_postprocess<H>(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RankedHit {
     pub id: String,
     pub title: String,
@@ -1650,6 +1762,48 @@ pub fn run_ranked_scoped(
 ) -> anyhow::Result<RankedRun> {
     use crate::hybrid;
     use crate::indexer::SearchableIndex as _;
+    // Lexical search does not go through the encoder; callers route it to
+    // `AnyIndex::search`. Reject it here rather than panic (single layout)
+    // or silently run hybrid fusion (segmented layout).
+    anyhow::ensure!(
+        opts.mode != RankMode::Bm25,
+        "run_ranked_scoped needs a hybrid, rerank or semantic mode; use AnyIndex::search for bm25"
+    );
+    if opts.mode == RankMode::LambdaMart {
+        use crate::ltr;
+        anyhow::ensure!(
+            top_k <= ltr::LTR_DEFAULT_POOL_DEPTH,
+            "LambdaMART supports top_k <= 50"
+        );
+        anyhow::ensure!(
+            opts.max_per_file == 1 && opts.semantic_candidates == 200
+                && matches!(opts.fusion, FusionArg::Weighted) && opts.alpha == 0.25,
+            "LambdaMART requires max_per_file=1, semantic_candidates=200, weighted fusion and alpha=0.25"
+        );
+        let hybrid = SearchOpts {
+            mode: RankMode::Hybrid,
+            ..*opts
+        };
+        let total = Instant::now();
+        if top_k == 0 {
+            return run_ranked_scoped(index, embedder, query, 0, &hybrid, scope);
+        }
+        let (trace, mut run) = retrieve_ltr(
+            index,
+            embedder,
+            query,
+            top_k,
+            ltr::LTR_DEFAULT_POOL_DEPTH,
+            ltr::MODEL_EXPANSION,
+            &hybrid,
+            scope,
+        )?;
+        let score = Instant::now();
+        run.results = ltr::rerank(trace, top_k);
+        run.score_ms += score.elapsed().as_secs_f64() * 1000.0;
+        run.total_ms = total.elapsed().as_secs_f64() * 1000.0;
+        return Ok(run);
+    }
     if index.as_single().is_none() {
         return run_ranked_segmented(index, embedder, query, top_k, opts, scope);
     }
@@ -1705,7 +1859,7 @@ pub fn run_ranked_scoped(
         && has_symbol_boost_terms(effective_query);
     let apply_path = opts.path_boost.is_finite()
         && opts.path_boost > 0.0
-        && has_symbol_boost_terms(effective_query);
+        && has_path_boost_terms(effective_query);
     let post_process = opts.max_per_file > 0
         || apply_boost
         || apply_path
@@ -1715,7 +1869,7 @@ pub fn run_ranked_scoped(
     let fuse_k = if post_process { usize::MAX } else { top_k };
 
     let (hits, stats, bm25_ms, embed_ms, score_ms) = match opts.mode {
-        RankMode::Bm25 => unreachable!(),
+        RankMode::Bm25 | RankMode::LambdaMart => unreachable!("handled by run_ranked_scoped"),
         RankMode::Hybrid => {
             let pool = opts.semantic_candidates.max(top_k);
             let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
@@ -1815,6 +1969,54 @@ pub fn run_ranked_scoped(
     })
 }
 
+#[cfg(feature = "semantic")]
+fn segmented_candidates(
+    seg: &crate::segments::SegmentedIndex,
+    embedder: &dyn QueryEncoder,
+    effective_query: &str,
+    bm25_query: &str,
+    pool: usize,
+    opts: &SearchOpts,
+    scope: Option<&DocScope>,
+) -> anyhow::Result<(
+    Vec<f32>,
+    Vec<(usize, u32, f32)>,
+    crate::block_max_wand::SearchStats,
+    f64,
+    f64,
+)> {
+    let lexical = || {
+        let t = Instant::now();
+        let (hits, stats) = if opts.mode == RankMode::Semantic {
+            (Vec::new(), crate::block_max_wand::SearchStats::default())
+        } else {
+            seg.search_hits_raw_scoped(bm25_query, pool, scope)
+        };
+        (hits, stats, t.elapsed().as_secs_f64() * 1000.0)
+    };
+    let encode = || -> anyhow::Result<_> {
+        let t = Instant::now();
+        let qvec = embedder.embed_query(effective_query)?;
+        Ok((qvec, t.elapsed().as_secs_f64() * 1000.0))
+    };
+    // Only spawn a helper when there is inference to overlap: neither a cheap
+    // lookup nor semantic-only retrieval benefits from creating a BM25 thread.
+    if opts.mode == RankMode::Semantic || embedder.cheap_query(effective_query) {
+        let (qvec, embed_ms) = encode()?;
+        let (hits, stats, bm25_ms) = lexical();
+        Ok((qvec, hits, stats, embed_ms, bm25_ms))
+    } else {
+        std::thread::scope(|scope| {
+            let bm25 = scope.spawn(lexical);
+            let (qvec, embed_ms) = encode()?;
+            let (hits, stats, bm25_ms) = bm25
+                .join()
+                .map_err(|_| anyhow::anyhow!("BM25 helper thread panicked"))?;
+            Ok::<_, anyhow::Error>((qvec, hits, stats, embed_ms, bm25_ms))
+        })
+    }
+}
+
 /// Ranked retrieval over a segmented index: BM25 across segments plus an
 /// graph-routed semantic pool (exact scans for segments without graphs or on
 /// explicit request), fused like the single-index path. No segmented IVF/PQ.
@@ -1874,38 +2076,8 @@ fn run_ranked_segmented(
         effective_query
     };
 
-    let lexical = || {
-        let t = Instant::now();
-        let (hits, stats) = if opts.mode == RankMode::Semantic {
-            (Vec::new(), crate::block_max_wand::SearchStats::default())
-        } else {
-            seg.search_hits_raw_scoped(bm25_query, pool, scope)
-        };
-        (hits, stats, t.elapsed().as_secs_f64() * 1000.0)
-    };
-    let encode = || -> anyhow::Result<_> {
-        let t = Instant::now();
-        let qvec = embedder.embed_query(effective_query)?;
-        Ok((qvec, t.elapsed().as_secs_f64() * 1000.0))
-    };
-    // Only spawn a helper when there is inference to overlap: neither a cheap
-    // lookup nor semantic-only retrieval benefits from creating a BM25 thread.
     let (qvec, bm25_hits, mut stats, embed_ms, bm25_ms) =
-        if opts.mode == RankMode::Semantic || embedder.cheap_query(effective_query) {
-            let (qvec, embed_ms) = encode()?;
-            let (hits, stats, bm25_ms) = lexical();
-            (qvec, hits, stats, embed_ms, bm25_ms)
-        } else {
-            std::thread::scope(|scope| {
-                let bm25 = scope.spawn(lexical);
-                let (qvec, embed_ms) = encode()?;
-                let (hits, stats, bm25_ms) = bm25
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("BM25 helper thread panicked"))?;
-                Ok::<_, anyhow::Error>((qvec, hits, stats, embed_ms, bm25_ms))
-            })?
-        };
-
+        segmented_candidates(seg, embedder, effective_query, bm25_query, pool, opts, scope)?;
     let t_score = Instant::now();
     let live = |si: usize, doc: u32| {
         seg.is_live(si, doc) && scope.is_none_or(|s| s.contains(si, doc))
@@ -1915,7 +2087,7 @@ fn run_ranked_segmented(
         && has_symbol_boost_terms(effective_query);
     let apply_path = opts.path_boost.is_finite()
         && opts.path_boost > 0.0
-        && has_symbol_boost_terms(effective_query);
+        && has_path_boost_terms(effective_query);
     let post_process = opts.max_per_file > 0
         || apply_boost
         || apply_path
@@ -1996,6 +2168,220 @@ fn run_ranked_segmented(
         vector_stats,
         total_ms: total.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+pub(crate) fn extract_path_terms_crate(query: &str) -> Vec<&str> {
+    extract_path_terms(query)
+}
+
+pub(crate) fn path_bonus_for_crate(hit: &RankedHit, q_terms: &[&str], boost: f32) -> f32 {
+    path_bonus_for(hit, q_terms, boost)
+}
+
+/// Run the exact production Stage-1 `Hybrid` retrieval path (with full live
+/// embedding validation) and extract a versioned canonical Stage-2A LTR feature
+/// trace (shared 1-for-1 between offline trace export and serving).
+///
+/// Explicitly restricted to `RankMode::Hybrid` and `opts.max_per_file == 1`
+/// (unique-file reranking with exact production overflow backfill preserved in
+/// `LtrTrace::overflow`).
+#[cfg(feature = "semantic")]
+pub fn run_ltr_trace_scoped<E: QueryEncoder>(
+    index: &searcher::AnyIndex,
+    embedder: &E,
+    query: &str,
+    serve_top_k: usize,
+    top_n: usize,
+    rrf_union_expand: usize,
+    opts: &SearchOpts,
+    scope: Option<&crate::scope::DocScope>,
+) -> anyhow::Result<crate::ltr::LtrTrace> {
+    Ok(retrieve_ltr(
+        index,
+        embedder,
+        query,
+        serve_top_k,
+        top_n,
+        rrf_union_expand,
+        opts,
+        scope,
+    )?
+    .0)
+}
+
+// Offline traces and serving share candidate generation, validation and feature extraction.
+#[cfg(feature = "semantic")]
+fn retrieve_ltr(
+    index: &searcher::AnyIndex,
+    embedder: &dyn QueryEncoder,
+    query: &str,
+    serve_top_k: usize,
+    top_n: usize,
+    rrf_union_expand: usize,
+    opts: &SearchOpts,
+    scope: Option<&crate::scope::DocScope>,
+) -> anyhow::Result<(crate::ltr::LtrTrace, RankedRun)> {
+    if opts.mode != RankMode::Hybrid {
+        anyhow::bail!(
+            "Stage-2A LTR trace/reranking requires RankMode::Hybrid (got {:?})",
+            opts.mode
+        );
+    }
+    if opts.max_per_file != 1 {
+        anyhow::bail!(
+            "Stage-2A LTR trace/reranking requires max_per_file == 1 (got {})",
+            opts.max_per_file
+        );
+    }
+
+    // Validate live embedding stores identically to `run_ranked_scoped` /
+    // `run_ranked_segmented` BEFORE returning early on `top_n == 0`.
+    match index.kind() {
+        searcher::IndexKind::Segmented(seg) => {
+            let stores = index.segment_stores().context(
+                "segmented index has no embeddings; rebuild with --segmented (not --lexical)",
+            )?;
+            for (si, store) in stores.stores.iter().enumerate() {
+                if let Some(store) = store {
+                    store.validate_live(|id| seg.is_live(si, id))?;
+                }
+            }
+        }
+        searcher::IndexKind::Single(_) => {
+            let embeddings = index
+                .embeddings()
+                .context("no embeddings.bin — run `embed --index ... --input ...` first")?;
+            embeddings.validate_live(|_| true)?;
+        }
+    }
+
+    let mut run = RankedRun {
+        results: Vec::new(),
+        stats: crate::block_max_wand::SearchStats {
+            num_docs_total: index.num_docs() as usize,
+            ..Default::default()
+        },
+        bm25_ms: 0.0,
+        embed_ms: 0.0,
+        score_ms: 0.0,
+        vector_stats: None,
+        total_ms: 0.0,
+    };
+    if top_n == 0 {
+        return Ok((
+            crate::ltr::extract_ltr_trace(index, query, Vec::new(), opts, 0, rrf_union_expand),
+            run,
+        ));
+    }
+
+    // Retrieve exactly what serving `serve_top_k` would (run_ranked_scoped
+    // pools `semantic_candidates.max(top_k)`), so the traced candidates and
+    // their pool-normalized features are the served ones; `top_n` only
+    // decides how many of them become rows.
+    let pool = opts.semantic_candidates.max(serve_top_k);
+    let clean_owned;
+    let effective_query = if opts.clean_query_boilerplate {
+        clean_owned = strip_query_boilerplate(query);
+        clean_owned.as_ref()
+    } else {
+        query
+    };
+    let bm25_query_owned;
+    let bm25_query = if opts.filter_bm25_fillers {
+        bm25_query_owned = strip_bm25_fillers(effective_query);
+        bm25_query_owned.as_str()
+    } else {
+        effective_query
+    };
+
+    let score_started;
+    let detailed = match index.kind() {
+        searcher::IndexKind::Segmented(seg) => {
+            let stores = index.segment_stores().expect("validated above");
+            let (qvec, bm25_hits, stats, embed_ms, bm25_ms) = segmented_candidates(
+                seg,
+                embedder,
+                effective_query,
+                bm25_query,
+                pool,
+                opts,
+                scope,
+            )?;
+            run.stats = stats;
+            run.stats.num_docs_total = index.num_docs() as usize;
+            run.embed_ms = embed_ms;
+            run.bm25_ms = bm25_ms;
+            score_started = Instant::now();
+            let live = |si: usize, doc: u32| {
+                seg.is_live(si, doc) && scope.is_none_or(|s| s.contains(si, doc))
+            };
+            let (sem, work) = crate::hybrid::segmented_semantic_pool_scoped(
+                stores,
+                &live,
+                scope,
+                &qvec,
+                pool,
+                opts.ann_ef,
+                opts.exact_vectors,
+            );
+            run.vector_stats = Some(work);
+            crate::hybrid::segmented_fuse_detailed(
+                &bm25_hits,
+                sem,
+                stores,
+                &qvec,
+                fusion_from(opts),
+                usize::MAX,
+            )
+        }
+        searcher::IndexKind::Single(disk) => {
+            let embeddings = index.embeddings().expect("validated above");
+            let scoped = scope.map(|s| crate::scope::Scoped {
+                inner: disk.as_ref(),
+                allowed: s.segment_bits(0),
+            });
+            let accept = scope.map(|s| move |doc: u32| s.contains(0, doc));
+            let accept_ref: Option<&dyn Fn(u32) -> bool> =
+                accept.as_ref().map(|f| f as &dyn Fn(u32) -> bool);
+            let bm25_index: &dyn crate::indexer::SearchableIndex = match &scoped {
+                Some(view) => view,
+                None => disk.as_ref(),
+            };
+            let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
+                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, pool)?;
+            run.stats = stats;
+            run.embed_ms = embed_ms;
+            run.bm25_ms = bm25_ms;
+            score_started = Instant::now();
+            crate::hybrid::merge_retrieve_ivf_filtered_detailed(
+                &bm25_hits,
+                embeddings,
+                &qvec,
+                fusion_from(opts),
+                usize::MAX,
+                pool,
+                if opts.exact_vectors {
+                    None
+                } else {
+                    index.ivf()
+                },
+                opts.nprobe,
+                choose_pq(index, opts, serve_top_k),
+                accept_ref,
+            )
+        }
+    };
+
+    let trace = crate::ltr::extract_ltr_trace(
+        index,
+        effective_query,
+        detailed,
+        opts,
+        top_n,
+        rrf_union_expand,
+    );
+    run.score_ms = score_started.elapsed().as_secs_f64() * 1000.0;
+    Ok((trace, run))
 }
 
 /// The retrieval knobs shared by every searching subcommand; flattened
@@ -2633,3 +3019,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, feature = "semantic"))]
+mod bm25f_bench;

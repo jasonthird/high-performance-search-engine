@@ -397,10 +397,10 @@ fn failed_sidecar_preparation_preserves_published_documents() {
     let dir = temp.path();
     let mut writer = SegmentedWriter::open_or_create(dir, false, 1).unwrap();
     let old = InputDoc { id: "file.rs:1-4".into(), title: "old".into(), body: "original permission".into() };
-    writer.add_documents(&[old.clone()]).unwrap();
+    writer.add_documents(std::slice::from_ref(&old)).unwrap();
     let before = std::fs::read(dir.join("manifest.bin")).unwrap();
     let replacement = InputDoc { body: "updated permission".into(), ..old.clone() };
-    let error = writer.upsert_documents_prepared(&[replacement.clone()], &[old.id.clone()], |pending, _| {
+    let error = writer.upsert_documents_prepared(std::slice::from_ref(&replacement), std::slice::from_ref(&old.id), |pending, _| {
         assert!(pending.join("meta.bin").exists());
         let published = SegmentedIndex::open(dir)?;
         assert_eq!(published.num_segments(), 1);

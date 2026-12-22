@@ -19,7 +19,7 @@
 //! L2-normalized embeddings is a plain dot product.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
@@ -396,10 +396,7 @@ pub fn write_f16(dir: &Path, dim: u32, vectors: &[Vec<f32>]) -> anyhow::Result<u
         vectors.iter().all(|v| v.len() == dim as usize),
         "embedding dim mismatch"
     );
-    let path = dir.join(EMBEDDINGS_FILE);
-    let mut w = BufWriter::new(
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = crate::storage::AtomicFile::create(&dir.join(EMBEDDINGS_FILE))?;
     let num_docs = vectors.len() as u32;
     w.write_all(MAGIC)?;
     w.write_all(&VERSION.to_le_bytes())?;
@@ -412,9 +409,7 @@ pub fn write_f16(dir: &Path, dim: u32, vectors: &[Vec<f32>]) -> anyhow::Result<u
             w.write_all(&f32_to_f16(x).to_le_bytes())?;
         }
     }
-    w.flush()?;
-    drop(w);
-    Ok(std::fs::metadata(&path)?.len())
+    w.commit()
 }
 
 #[cfg(test)]

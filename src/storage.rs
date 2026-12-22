@@ -2,9 +2,10 @@
 //!
 //! Three files inside the index directory, **all memory-mapped**:
 //!
-//! - `meta.bin` (format v3): a small fixed header plus raw little-endian
+//! - `meta.bin` (format v4): a small fixed header plus raw little-endian
 //!   array sections — document lengths/offsets, per-term statistics,
-//!   flattened block skip-tables, and a front-coded term dictionary.
+//!   flattened block skip-tables, a front-coded term dictionary, and
+//!   optional field lengths and title term slots for code indexes.
 //!   Nothing is deserialized at load: sections are cast in place
 //!   (`bytemuck`) and paged in by the OS on first touch, so opening an
 //!   index is O(1) regardless of vocabulary size.
@@ -50,19 +51,90 @@ pub(crate) const IDS_FILE: &str = "ids.bin";
 /// change detection in upserts.
 pub(crate) const HASHES_FILE: &str = "hashes.bin";
 
+/// A file written next to its destination and renamed over it on
+/// [`AtomicFile::commit`]. A crash, a full disk or an early `?` leaves the
+/// previous file intact, and a reader that has the old file mmapped keeps a
+/// valid mapping instead of seeing it truncated under it (SIGBUS). Dropping
+/// an uncommitted file removes the temporary.
+pub(crate) struct AtomicFile {
+    path: std::path::PathBuf,
+    tmp: std::path::PathBuf,
+    w: Option<BufWriter<File>>,
+}
+
+impl AtomicFile {
+    pub(crate) fn create(path: &Path) -> anyhow::Result<Self> {
+        Self::with_capacity(8 * 1024, path)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize, path: &Path) -> anyhow::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Unique per writer and created exclusively: two writers never share
+        // (and truncate) one temporary.
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        Ok(Self { path: path.to_path_buf(), tmp, w: Some(BufWriter::with_capacity(capacity, file)) })
+    }
+
+    /// Flush and rename over the destination; returns the file's size. On
+    /// failure the temporary is removed and the destination left as it was.
+    pub(crate) fn commit(mut self) -> anyhow::Result<u64> {
+        let w = self.w.take().expect("AtomicFile committed twice");
+        let installed = (|| -> anyhow::Result<u64> {
+            let file = w
+                .into_inner()
+                .map_err(|e| e.into_error())
+                .with_context(|| format!("failed to flush {}", self.tmp.display()))?;
+            let len = file.metadata()?.len();
+            drop(file);
+            fs::rename(&self.tmp, &self.path)
+                .with_context(|| format!("failed to install {}", self.path.display()))?;
+            Ok(len)
+        })();
+        if installed.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        installed
+    }
+}
+
+impl Write for AtomicFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.w.as_mut().expect("AtomicFile already committed").write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.w.as_mut().expect("AtomicFile already committed").write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.as_mut().expect("AtomicFile already committed").flush()
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if self.w.take().is_some() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 /// Write the content-hash sidecar.
 pub(crate) fn write_hashes_file(
     dir: &Path,
     hashes: impl Iterator<Item = u64>,
 ) -> anyhow::Result<()> {
-    let path = dir.join(HASHES_FILE);
-    let mut w = BufWriter::new(
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = AtomicFile::create(&dir.join(HASHES_FILE))?;
     for h in hashes {
         w.write_all(&h.to_le_bytes())?;
     }
-    w.flush().context("failed to flush hashes file")?;
+    w.commit().context("failed to write hashes file")?;
     Ok(())
 }
 
@@ -75,15 +147,12 @@ pub(crate) fn id_hash(id: &str) -> u64 {
 pub(crate) fn write_ids_file(dir: &Path, ids: impl Iterator<Item = u64>) -> anyhow::Result<()> {
     let mut entries: Vec<(u64, u32)> = ids.enumerate().map(|(d, h)| (h, d as u32)).collect();
     entries.sort_unstable();
-    let path = dir.join(IDS_FILE);
-    let mut w = BufWriter::new(
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = AtomicFile::create(&dir.join(IDS_FILE))?;
     for (h, d) in entries {
         w.write_all(&h.to_le_bytes())?;
         w.write_all(&(d as u64).to_le_bytes())?;
     }
-    w.flush().context("failed to flush ids file")?;
+    w.commit().context("failed to write ids file")?;
     Ok(())
 }
 
@@ -106,7 +175,13 @@ const S_BLOCK_MIN_LENS: usize = 10; // u32 x num_blocks
 const S_BLOCK_BYTE_OFFSETS: usize = 11; // u32 x num_blocks
 const S_DICT_GROUPS: usize = 12; // u32 x num_groups+1
 const S_DICT_BYTES: usize = 13; // u8  x ...
-const NUM_SECTIONS: usize = 14;
+// v4 readers follow section offsets, so optional trailing entries are
+// backward compatible. The upper flag word stores the folded title weight.
+const BASE_SECTIONS: usize = 14;
+const S_FIELD_TOTALS: usize = 14;
+const S_FIELD_OFFSETS: usize = 15;
+const S_FIELD_SLOTS: usize = 16;
+const NUM_SECTIONS: usize = 17;
 
 /// Builder-side metadata, written verbatim as mmap-able sections.
 /// "Slot" is a term's position in the per-term arrays and postings file;
@@ -188,15 +263,16 @@ pub(crate) fn front_code_dict<'a>(
     (group_offsets, bytes)
 }
 
-/// Write meta.bin v3: header + section table + 8-aligned raw sections.
+/// Write meta.bin v4: header + section table + 8-aligned raw sections.
 /// Returns its size in bytes.
 pub(crate) fn write_meta(
     meta: &MetaSections,
+    fields: Option<&crate::bm25f::Fields>,
     dict: (&[u32], &[u8]),
     dir: &Path,
 ) -> anyhow::Result<u64> {
     let (dict_groups, dict_bytes) = dict;
-    let sections: [&[u8]; NUM_SECTIONS] = [
+    let mut sections: Vec<&[u8]> = vec![
         bytemuck::cast_slice(&meta.doc_lens),
         bytemuck::cast_slice(&meta.doc_offsets),
         bytemuck::cast_slice(&meta.term_dfs),
@@ -213,8 +289,13 @@ pub(crate) fn write_meta(
         dict_bytes,
     ];
 
+    if let Some(f) = fields {
+        sections.push(bytemuck::cast_slice(&f.totals));
+        sections.push(bytemuck::cast_slice(&f.offsets));
+        sections.push(bytemuck::cast_slice(&f.slots));
+    }
     // Header: magic, then u64 fields, then the section table.
-    let header_len = 8 + 8 * 6 + NUM_SECTIONS * 16;
+    let header_len = 8 + 8 * 6 + sections.len() * 16;
     let mut offset = (header_len as u64).next_multiple_of(8);
     let mut table = Vec::with_capacity(NUM_SECTIONS);
     for s in &sections {
@@ -222,11 +303,7 @@ pub(crate) fn write_meta(
         offset = (offset + s.len() as u64).next_multiple_of(8);
     }
 
-    let path = dir.join(META_FILE);
-    let mut w = BufWriter::with_capacity(
-        1 << 20,
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = AtomicFile::with_capacity(1 << 20, &dir.join(META_FILE))?;
     w.write_all(MAGIC)?;
     w.write_all(&4u64.to_le_bytes())?; // version
     w.write_all(&(meta.doc_lens.len() as u64).to_le_bytes())?;
@@ -238,6 +315,9 @@ pub(crate) fn write_meta(
     let mut flags = u64::from(meta.remove_stopwords);
     if meta.code_mode {
         flags |= 2;
+    }
+    if let Some(f) = fields {
+        flags |= u64::from(f.weight) << 32;
     }
     w.write_all(&flags.to_le_bytes())?;
     w.write_all(&(meta.avg_doc_len.to_bits() as u64).to_le_bytes())?;
@@ -254,9 +334,7 @@ pub(crate) fn write_meta(
         w.write_all(s)?;
         written += s.len() as u64;
     }
-    w.flush().context("failed to flush metadata")?;
-    drop(w);
-    Ok(fs::metadata(&path)?.len())
+    w.commit().context("failed to write metadata")
 }
 
 pub(crate) fn mmap_file(path: &Path) -> anyhow::Result<(Mmap, u64)> {
@@ -288,6 +366,8 @@ pub struct DiskIndex {
     code_mode: bool,
     avg_doc_len: f32,
     sections: [(u64, u64); NUM_SECTIONS],
+    field_weight: u32,
+    legacy_fields: Option<crate::bm25f::Fields>,
 }
 
 /// Serialize an in-memory index into `<dir>/{meta,postings,docs}.bin`.
@@ -297,12 +377,14 @@ pub fn save_index(index: &Index, dir: &Path) -> anyhow::Result<u64> {
         .with_context(|| format!("failed to create index directory {}", dir.display()))?;
 
     // --- docs.bin: the document store -----------------------------------
+    // Every file is staged and installed together right before meta.bin, so
+    // a failed save never leaves an index mixing two builds' files (and a
+    // reader's mmap of the old ones stays valid).
     let docs_path = dir.join(DOCS_FILE);
     let mut doc_offsets: Vec<u64> = Vec::with_capacity(index.docs().len() + 1);
+    let mut docs_file = AtomicFile::create(&docs_path)?;
     {
-        let file = File::create(&docs_path)
-            .with_context(|| format!("failed to create {}", docs_path.display()))?;
-        let mut writer = BufWriter::new(file);
+        let writer = &mut docs_file;
         let mut record = Vec::new();
         let mut offset = 0u64;
         doc_offsets.push(0);
@@ -315,16 +397,11 @@ pub fn save_index(index: &Index, dir: &Path) -> anyhow::Result<u64> {
             offset += record.len() as u64;
             doc_offsets.push(offset);
         }
-        writer.flush().context("failed to flush docs file")?;
     }
-    write_ids_file(dir, index.docs().iter().map(|d| id_hash(&d.external_id)))?;
-    write_hashes_file(dir, index.docs().iter().map(|d| d.content_hash))?;
 
     // --- postings.bin + per-term/block tables ----------------------------
     let postings_path = dir.join(POSTINGS_FILE);
-    let file = File::create(&postings_path)
-        .with_context(|| format!("failed to create {}", postings_path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = AtomicFile::create(&postings_path)?;
 
     let num_terms = index.num_terms();
     let block_size = index.block_size();
@@ -359,8 +436,7 @@ pub fn save_index(index: &Index, dir: &Path) -> anyhow::Result<u64> {
         block_max_tfs.extend_from_slice(&list.block_max_tfs);
         block_min_lens.extend_from_slice(&list.block_min_lens);
     }
-    writer.flush().context("failed to flush postings file")?;
-    drop(writer);
+    let postings_file = writer;
 
     // --- meta.bin --------------------------------------------------------
     // In-memory builds assign term ids in sorted-name order, so slot order
@@ -391,8 +467,12 @@ pub fn save_index(index: &Index, dir: &Path) -> anyhow::Result<u64> {
         block_min_lens,
         block_byte_offsets,
     };
-    let meta_size = write_meta(&meta, (&dict_groups, &dict_bytes), dir)?;
-    Ok(meta_size + fs::metadata(&postings_path)?.len() + fs::metadata(&docs_path)?.len())
+    let docs_size = docs_file.commit().context("failed to write docs file")?;
+    let postings_size = postings_file.commit().context("failed to write postings file")?;
+    write_ids_file(dir, index.docs().iter().map(|d| id_hash(&d.external_id)))?;
+    write_hashes_file(dir, index.docs().iter().map(|d| d.content_hash))?;
+    let meta_size = write_meta(&meta, index.fields.as_ref(), (&dict_groups, &dict_bytes), dir)?;
+    Ok(meta_size + postings_size + docs_size)
 }
 
 /// Open an index. No deserialization happens: the three files are
@@ -413,8 +493,8 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
     };
 
     anyhow::ensure!(
-        meta.len() >= 8 + 8 * 6 + NUM_SECTIONS * 16 && &meta[..8] == MAGIC,
-        "not an high-performance-search-engine v3 index"
+        meta.len() >= 8 + 8 * 6 + BASE_SECTIONS * 16 && &meta[..8] == MAGIC,
+        "not a high-performance-search-engine v4 index"
     );
     let u64_at = |pos: usize| -> u64 {
         u64::from_le_bytes(meta[pos..pos + 8].try_into().expect("header read"))
@@ -432,7 +512,10 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
         "corrupt index: invalid avg_doc_len ({avg_doc_len})"
     );
     let mut sections = [(0u64, 0u64); NUM_SECTIONS];
-    for (i, s) in sections.iter_mut().enumerate() {
+    let field_weight = (flags >> 32) as u32;
+    let count = if field_weight > 0 { NUM_SECTIONS } else { BASE_SECTIONS };
+    anyhow::ensure!(meta.len() >= 56 + count * 16, "truncated section table");
+    for (i, s) in sections[..count].iter_mut().enumerate() {
         *s = (u64_at(56 + i * 16), u64_at(64 + i * 16));
     }
     // Validate the section table before anything slices into the mmap:
@@ -446,7 +529,17 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
         );
     }
 
+    if field_weight > 0 {
+        anyhow::ensure!(
+            code_mode && sections[S_FIELD_TOTALS].1 == 32
+                && num_docs.checked_mul(16) == Some(sections[S_FIELD_OFFSETS].1 as usize)
+                && sections[S_FIELD_SLOTS].1 % 4 == 0,
+            "invalid BM25F sections"
+        );
+    }
     Ok(DiskIndex {
+        field_weight,
+        legacy_fields: None,
         meta,
         postings,
         docs,
@@ -464,6 +557,33 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
 }
 
 impl DiskIndex {
+    pub(crate) fn fields(&self) -> Option<crate::bm25f::View<'_>> {
+        if self.field_weight == 0 {
+            return self.legacy_fields.as_ref().map(|f| f.view());
+        }
+        Some(crate::bm25f::View {
+            weight: self.field_weight,
+            totals: self.u64s(S_FIELD_TOTALS).try_into().unwrap(),
+            offsets: bytemuck::cast_slice(self.section(S_FIELD_OFFSETS)),
+            slots: self.u32s(S_FIELD_SLOTS),
+        })
+    }
+
+    // Legacy code segments still have the weight in their manifest. Rebuild
+    // title occurrences in RAM until compaction writes the extra sections.
+    pub(crate) fn restore_fields(&mut self, weight: u32) {
+        if self.code_mode && self.fields().is_none() {
+            let mut fields = crate::bm25f::Fields::new(weight);
+            let tokenizer = crate::tokenizer::Tokenizer::with_flags(self.remove_stopwords, true);
+            for doc in 0..self.num_docs as u32 {
+                fields.push(&self.doc_summary(doc).title, self.doc_len(doc), &tokenizer, |t| {
+                    self.dict_lookup(t).map(|rank| self.u32s(S_NAME_TO_SLOT)[rank])
+                });
+            }
+            self.legacy_fields = Some(fields);
+        }
+    }
+
     /// Total on-disk size (meta + postings + docs) in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes
@@ -694,6 +814,11 @@ impl DiskIndex {
         let region = region_offsets[slot] as usize..region_offsets[slot + 1] as usize;
         let rows = block_rows[slot] as usize..block_rows[slot + 1] as usize;
         Some(TermPostings {
+            fields: self.fields().map(|fields| crate::bm25f::Term {
+                avg: crate::bm25f::averages(fields.totals, self.num_docs),
+                fields,
+                slot: slot as u32,
+            }),
             idf,
             avg_doc_len,
             df,

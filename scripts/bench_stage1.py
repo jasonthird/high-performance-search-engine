@@ -203,6 +203,7 @@ def compute_run_signature(queries_path: Path, worker_bin: Path, args: argparse.N
         os.environ.get("HIPS_BENCH_S15", "") not in ("", "0")
     )
     fusion_enabled = os.environ.get("HIPS_BENCH_FUSION", "") not in ("", "0")
+    ltr_trace_enabled = os.environ.get("HIPS_BENCH_LTR_TRACE", "") not in ("", "0")
     return {
         "queries_sha16": q_sha,
         "depth": args.depth,
@@ -210,6 +211,7 @@ def compute_run_signature(queries_path: Path, worker_bin: Path, args: argparse.N
         "ablate": bool(getattr(args, "ablate", False)),
         "s15": s15_enabled,
         "fusion": fusion_enabled,
+        "ltr_trace": ltr_trace_enabled,
         "worker_size": w_stat.st_size,
         "worker_mtime_ns": w_stat.st_mtime_ns,
     }

@@ -93,7 +93,14 @@ impl SpellCorrector {
                 }
                 let better = match best {
                     None => true,
-                    Some((bed, bdf, _)) => ed < bed || (ed == bed && *df > bdf),
+                    // Ties fall back to the term itself: `ids` come from a
+                    // HashSet of variants, whose order is random per process.
+                    Some((bed, bdf, bid)) => {
+                        ed < bed
+                            || (ed == bed
+                                && (*df > bdf
+                                    || (*df == bdf && *term < self.terms[bid as usize].0)))
+                    }
                 };
                 if better {
                     best = Some((ed, *df, id));

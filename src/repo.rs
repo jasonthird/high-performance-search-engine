@@ -329,43 +329,109 @@ fn strip_prefix_path<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
 /// Glob matcher for the gitignore subset: `*` (not crossing `/`), `**`,
 /// `?`, and character classes are not supported beyond `*`/`?`.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_inner(pattern.as_bytes(), text.as_bytes())
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    // Up to two wildcards backtrack in polynomial time; more can go
+    // exponential (`*a*a*a*a*b` against a long path), so those runs
+    // memoize on (pattern suffix, text suffix).
+    if p.iter().filter(|&&c| c == b'*').count() <= 2 {
+        return glob_inner(p, t, &mut None);
+    }
+    let mut memo = GlobMemo { stride: t.len() + 1, state: vec![0; (p.len() + 1) * (t.len() + 1)] };
+    glob_inner(p, t, &mut Some(&mut memo))
 }
+
+/// Results of `glob_inner` keyed by the remaining pattern and text lengths
+/// (every call works on suffixes of the original inputs): 0 unknown,
+/// 1 no match, 2 match.
+struct GlobMemo {
+    stride: usize,
+    state: Vec<u8>,
+}
+
+/// Most alternatives a caller-supplied brace pattern may expand to; larger
+/// expansions are kept literal (and so match nothing) instead of growing
+/// exponentially with the number of groups.
+const MAX_BRACE_ALTERNATIVES: usize = 256;
+
+/// Longest caller-supplied path glob that is matched at all.
+const MAX_GLOB_LEN: usize = 1024;
 
 /// The matcher for a caller-supplied path filter (the MCP `path_glob`):
 /// [`glob_match`] plus shell-style brace alternation, `**/*.{tex,rs}`,
 /// which agents write constantly. Gitignore rules never expand braces (git
 /// does not), so this stays separate from the ignore matcher.
 pub fn path_glob_match(pattern: &str, text: &str) -> bool {
-    expand_braces(pattern).iter().any(|p| glob_match(p, text))
+    path_glob_matcher(pattern)(text)
+}
+
+/// [`path_glob_match`] with the braces expanded once, for matching one
+/// pattern against many paths.
+pub fn path_glob_matcher(pattern: &str) -> impl Fn(&str) -> bool {
+    // Matching recurses per pattern byte and memoizes over pattern x path,
+    // so an absurdly long caller-supplied pattern matches nothing instead of
+    // exhausting the stack or memory. Real globs are a few dozen bytes.
+    let alternatives = if pattern.len() > MAX_GLOB_LEN { Vec::new() } else { expand_braces(pattern) };
+    move |text| alternatives.iter().any(|p| glob_match(p, text))
 }
 
 /// `a{b,c}d{e,f}` -> `abde abdf acde acdf`. A brace with no comma, or an
 /// unclosed one, is literal. Nesting is not supported (the inner group is
-/// left as written).
+/// left as written). An expansion past [`MAX_BRACE_ALTERNATIVES`] is kept
+/// literal.
 pub fn expand_braces(pattern: &str) -> Vec<String> {
+    expand_braces_capped(pattern).unwrap_or_else(|| vec![pattern.to_string()])
+}
+
+/// [`expand_braces`], or `None` once the expansion would exceed
+/// [`MAX_BRACE_ALTERNATIVES`].
+fn expand_braces_capped(pattern: &str) -> Option<Vec<String>> {
     let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_string()];
+        return Some(vec![pattern.to_string()]);
     };
     let Some(close_rel) = pattern[open..].find('}') else {
-        return vec![pattern.to_string()];
+        return Some(vec![pattern.to_string()]);
     };
     let close = open + close_rel;
     let inner = &pattern[open + 1..close];
     if !inner.contains(',') {
-        return vec![pattern.to_string()];
+        return Some(vec![pattern.to_string()]);
     }
     let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
-    let mut out = Vec::new();
+    let rests = expand_braces_capped(tail)?;
+    let alts = inner.split(',').count();
+    if alts.saturating_mul(rests.len()) > MAX_BRACE_ALTERNATIVES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(alts * rests.len());
     for alt in inner.split(',') {
-        for rest in expand_braces(tail) {
+        for rest in &rests {
             out.push(format!("{head}{alt}{rest}"));
         }
     }
-    out
+    Some(out)
 }
 
-fn glob_inner(p: &[u8], t: &[u8]) -> bool {
+fn glob_inner(p: &[u8], t: &[u8], memo: &mut Option<&mut GlobMemo>) -> bool {
+    if p.first() != Some(&b'*') {
+        return glob_step(p, t, memo);
+    }
+    let Some(m) = memo.as_deref_mut() else {
+        return glob_step(p, t, memo);
+    };
+    let key = p.len() * m.stride + t.len();
+    match m.state[key] {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let matched = glob_step(p, t, memo);
+    if let Some(m) = memo.as_deref_mut() {
+        m.state[key] = 1 + u8::from(matched);
+    }
+    matched
+}
+
+fn glob_step(p: &[u8], t: &[u8], memo: &mut Option<&mut GlobMemo>) -> bool {
     // `**` crosses path separators; a single `*` and `?` do not. Nested
     // wildcards need real backtracking (a single remembered star position is
     // not enough for `**/*.log`), so each wildcard recurses over the suffixes
@@ -378,12 +444,12 @@ fn glob_inner(p: &[u8], t: &[u8]) -> bool {
         }
         if double {
             // `**/` may also match zero directories.
-            if rest.first() == Some(&b'/') && glob_inner(&rest[1..], t) {
+            if rest.first() == Some(&b'/') && glob_inner(&rest[1..], t, memo) {
                 return true;
             }
             let mut i = 0;
             loop {
-                if glob_inner(rest, &t[i..]) {
+                if glob_inner(rest, &t[i..], memo) {
                     return true;
                 }
                 if i == t.len() {
@@ -394,7 +460,7 @@ fn glob_inner(p: &[u8], t: &[u8]) -> bool {
         }
         let mut i = 0;
         loop {
-            if glob_inner(rest, &t[i..]) {
+            if glob_inner(rest, &t[i..], memo) {
                 return true;
             }
             // A single `*` stops at a path separator.
@@ -411,7 +477,7 @@ fn glob_inner(p: &[u8], t: &[u8]) -> bool {
         return false;
     };
     if pc == tc || (pc == b'?' && tc != b'/') {
-        return glob_inner(&p[1..], &t[1..]);
+        return glob_inner(&p[1..], &t[1..], memo);
     }
     false
 }
@@ -1463,6 +1529,22 @@ mod tests {
         assert!(path_glob_match("**/*.{tex,rs}", "ch/7.Results.tex"));
         assert!(path_glob_match("**/*.{tex,rs}", "src/main.rs"));
         assert!(!path_glob_match("**/*.{tex,rs}", "src/main.py"));
+    }
+
+    #[test]
+    fn hostile_globs_stay_bounded() {
+        // 2^20 alternatives: kept literal instead of expanded.
+        let bomb = "{a,b}".repeat(20);
+        assert_eq!(expand_braces(&bomb), [bomb.clone()]);
+        assert!(!path_glob_match(&bomb, "ab"));
+        // Many wildcards against a long non-matching path: memoized, so this
+        // returns at once instead of backtracking exponentially.
+        let path = format!("{}/x", "a".repeat(200));
+        assert!(!glob_match("**a**a**a**a**a**a**a**b", &path));
+        assert!(glob_match("**a**a**a**a**a**a**a**x", &path));
+        assert!(glob_match("*a*a*a*/x", &path));
+        // Too long to match at all (and never recursed through).
+        assert!(!path_glob_match(&format!("{}*", "{a,b}".repeat(50_000)), "a"));
         assert!(!glob_match("**/*.{tex,rs}", "src/main.rs"), "gitignore matcher stays literal");
 
         let mut set = IgnoreSet::default();

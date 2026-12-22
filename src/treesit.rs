@@ -25,7 +25,13 @@
 //! worst case is exactly what hips did before.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How long a failed grammar load (offline, a sandboxed cache) is trusted
+/// before the next file of that language tries again.
+const GRAMMAR_RETRY: Duration = Duration::from_secs(300);
 
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
 
@@ -38,26 +44,52 @@ pub struct Lang {
     query_src: &'static str,
     compiled: OnceLock<Option<Query>>,
     // Drop queries before unloading their grammar (the global registry lives forever).
-    loaded: OnceLock<Option<crate::grammar::LoadedGrammar>>,
+    // Only successful loads are kept; a failure is retried after GRAMMAR_RETRY,
+    // so one offline moment does not pin a language to heuristic chunks.
+    loaded: OnceLock<crate::grammar::LoadedGrammar>,
+    failed_at: Mutex<Option<Instant>>,
+    warned: AtomicBool,
 }
 
 impl Lang {
     fn language(&self) -> Option<&Language> {
-        self.loaded
-            .get_or_init(|| match crate::grammar::load(self.name) {
-                Ok(grammar) => Some(grammar),
-                Err(e) => {
+        if let Some(grammar) = self.loaded.get() {
+            return Some(&grammar.language);
+        }
+        let mut failed_at = self.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(grammar) = self.loaded.get() {
+            return Some(&grammar.language); // loaded while we waited
+        }
+        if failed_at.is_some_and(|at| at.elapsed() < GRAMMAR_RETRY) {
+            return None;
+        }
+        match crate::grammar::load(self.name) {
+            Ok(grammar) => {
+                *failed_at = None;
+                Some(&self.loaded.get_or_init(|| grammar).language)
+            }
+            Err(e) => {
+                *failed_at = Some(Instant::now());
+                if !self.warned.swap(true, Ordering::Relaxed) {
                     eprintln!("warning: {} grammar unavailable: {e:#}; using heuristic chunks", self.name);
-                    None
                 }
-            })
-            .as_ref()
-            .map(|g| &g.language)
+                None
+            }
+        }
+    }
+
+    /// The last load attempt failed (and has not succeeded since).
+    fn load_failed(&self) -> bool {
+        self.loaded.get().is_none()
+            && self.failed_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     fn query(&self) -> Option<&Query> {
+        // Resolve the grammar first: a missing grammar must not be cached as
+        // a missing query.
+        let language = self.language()?;
         self.compiled
-            .get_or_init(|| match Query::new(self.language()?, self.query_src) {
+            .get_or_init(|| match Query::new(language, self.query_src) {
                 Ok(q) => Some(q),
                 Err(e) => {
                     // A broken query file must not take indexing down; the
@@ -79,6 +111,8 @@ macro_rules! lang {
             name: $name,
             exts: &[$($ext),*],
             loaded: OnceLock::new(),
+            failed_at: Mutex::new(None),
+            warned: AtomicBool::new(false),
             query_src: include_str!(concat!("../tree-sitters/", $query, ".scm")),
             compiled: OnceLock::new(),
         }
@@ -159,6 +193,27 @@ pub fn language_for(rel: &str, text: &str) -> Option<&'static Lang> {
         return by_name(if objc { "objc" } else { "matlab" });
     }
     LANGUAGES.iter().find(|l| l.exts.contains(&ext.as_str()))
+}
+
+/// Languages a path could be parsed as (both for `.m`, which is sniffed).
+fn languages_for_path(rel: &str) -> Vec<&'static Lang> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("m")) {
+        return ["objc", "matlab"].into_iter().filter_map(by_name).collect();
+    }
+    language_for(rel, "").into_iter().collect()
+}
+
+/// Whether `rel` was chunked heuristically only because its grammar failed
+/// to load (rather than because no grammar covers it).
+pub fn grammar_fallback(rel: &str) -> bool {
+    languages_for_path(rel).iter().any(|l| l.load_failed())
+}
+
+/// Whether the grammars for `rel` load now (retrying a past failure).
+pub fn grammar_available(rel: &str) -> bool {
+    let langs = languages_for_path(rel);
+    !langs.is_empty() && langs.iter().all(|l| l.language().is_some())
 }
 
 /// A definition found by the query: 1-based inclusive lines.

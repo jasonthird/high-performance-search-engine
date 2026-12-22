@@ -125,9 +125,9 @@ fn initialization_fallback_is_visible_and_keeps_the_same_index_and_paths() {
 }
 
 #[test]
-fn explicit_semantic_and_rerank_fail_without_results_when_encoder_is_unavailable() {
+fn explicit_vector_modes_fail_without_results_when_encoder_is_unavailable() {
     let f = Fixture::new();
-    for mode in ["semantic", "rerank"] {
+    for mode in ["semantic", "rerank", "lambdamart"] {
         let output = f.search(mode, &f.root, Some(&f.index), true);
         assert!(!output.status.success());
         assert_eq!(output.status.code(), Some(1));
@@ -378,6 +378,23 @@ impl Fixture {
 
 #[cfg(feature = "semantic")]
 #[test]
+fn mcp_lambdamart_requires_a_working_encoder() {
+    let f = Fixture::new();
+    let (output, responses) = mcp_calls(f.mcp_command(), &[serde_json::json!({
+        "name": "search_code",
+        "arguments": {"query": "permission", "mode": "lambdamart", "verbose": true}
+    })]);
+    assert!(output.status.success());
+    let result = &responses[0]["result"];
+    assert_eq!(result["isError"], true);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("not a readable GGUF file"));
+    let search = &result["structuredContent"]["diagnostics"]["last_search"];
+    assert_eq!(search["requested_mode"], "lambdamart");
+    assert_eq!(search["effective_mode"], serde_json::Value::Null);
+}
+
+#[cfg(feature = "semantic")]
+#[test]
 fn mcp_encoder_failure_is_an_error_and_explicit_lexical_recovery_preserves_scope() {
     use serde_json::json;
     let f = Fixture::new();
@@ -531,7 +548,7 @@ fn mcp_query_vectors_persist_across_servers_and_repository_indexes() {
     }
     let original_hits = responses[0]["result"]["structuredContent"]["diagnostics"]["last_search"]["hits"].clone();
     for fixture in [&first, &second] {
-        let (out, responses) = mcp_calls(command(fixture), &[search.clone()]);
+        let (out, responses) = mcp_calls(command(fixture), std::slice::from_ref(&search));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(responses[0]["result"]["isError"], false, "{}", responses[0]);
         let diag = &responses[0]["result"]["structuredContent"]["diagnostics"];

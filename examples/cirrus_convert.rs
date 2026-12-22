@@ -99,7 +99,7 @@ fn main() {
         .expect("write failed");
         out.write_all(b"\n").expect("write failed");
         num_docs += 1;
-        if num_docs % 500_000 == 0 {
+        if num_docs.is_multiple_of(500_000) {
             eprintln!("{num_docs} docs...");
         }
     }

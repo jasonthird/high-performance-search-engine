@@ -154,6 +154,156 @@ pub fn merge_retrieve_ivf(
     merge_retrieve_ivf_filtered(bm25_hits, embeddings, query, fusion, k, pool, ivf, nprobe, pq, None)
 }
 
+/// Full Stage-1 fusion output preserving per-list ranks and store presence for
+/// canonical Stage-2A LTR feature extraction without cross-chunk proxies.
+#[derive(Debug, Clone)]
+pub struct DetailedHit {
+    pub segment: usize,
+    pub doc_id: u32,
+    pub score: f32,
+    pub bm25: f32,
+    pub semantic: f32,
+    pub bm25_rank: u32,
+    pub sem_rank: u32,
+    pub has_sem_store: bool,
+}
+
+/// As [`merge_retrieve_ivf_filtered`], returning full [`DetailedHit`] records
+/// with exact 1-based BM25 and semantic list ranks (`0` = absent).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_retrieve_ivf_filtered_detailed(
+    bm25_hits: &[SearchHit],
+    embeddings: &EmbeddingStore,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+    pool: usize,
+    ivf: Option<&IvfIndex>,
+    nprobe: usize,
+    pq: Option<&PqIndex>,
+    accept: Option<&dyn Fn(u32) -> bool>,
+) -> Vec<DetailedHit> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let sem_pool = if k == usize::MAX { pool } else { pool.max(k) };
+    let sem_hits = semantic_pool_filtered(embeddings, query, sem_pool, ivf, nprobe, pq, accept);
+
+    let mut by_id: std::collections::HashMap<u32, (HybridHit, usize, usize)> =
+        std::collections::HashMap::new();
+    let mut sem_pos = 0usize;
+    for h in sem_hits {
+        let sr = if h.semantic.is_finite() {
+            sem_pos += 1;
+            sem_pos
+        } else {
+            0
+        };
+        by_id.insert(h.doc_id, (h, 0, sr));
+    }
+    let mut bm25_pos = 0usize;
+    for h in bm25_hits {
+        let br = if h.score.is_finite() && h.score > 0.0 {
+            bm25_pos += 1;
+            bm25_pos
+        } else {
+            0
+        };
+        by_id
+            .entry(h.doc_id)
+            .and_modify(|(row, prev_br, _)| {
+                row.bm25 = h.score;
+                *prev_br = br;
+            })
+            .or_insert_with(|| {
+                (
+                    HybridHit {
+                        doc_id: h.doc_id,
+                        score: 0.0,
+                        bm25: h.score,
+                        semantic: embeddings.cosine(h.doc_id, query),
+                    },
+                    br,
+                    0,
+                )
+            });
+    }
+
+    let mut rows: Vec<DetailedHit> = by_id
+        .into_values()
+        .map(|(hit, br, sr)| DetailedHit {
+            segment: 0,
+            doc_id: hit.doc_id,
+            score: hit.score,
+            bm25: hit.bm25,
+            semantic: hit.semantic,
+            bm25_rank: br as u32,
+            sem_rank: sr as u32,
+            has_sem_store: true,
+        })
+        .collect();
+    score_detailed_hits(&mut rows, fusion, k);
+    rows
+}
+
+fn score_detailed_hits(rows: &mut Vec<DetailedHit>, fusion: Fusion, k: usize) {
+    if rows.is_empty() {
+        return;
+    }
+    match fusion {
+        Fusion::Weighted { alpha } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
+            let (lo, hi) = min_max(rows.iter().filter(|r| r.bm25 > 0.0).map(|r| r.bm25));
+            let span = hi - lo;
+            for r in rows.iter_mut() {
+                let n = if r.bm25 <= 0.0 {
+                    0.0
+                } else if span <= f32::EPSILON {
+                    1.0
+                } else {
+                    (r.bm25 - lo) / span
+                };
+                r.score = alpha * n + (1.0 - alpha) * r.semantic;
+            }
+        }
+        Fusion::Saturated { alpha, bm25_k } => {
+            let alpha = sanitize_alpha(alpha, 0.0);
+            let bm25_k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
+            for r in rows.iter_mut() {
+                let n = if r.bm25 <= 0.0 {
+                    0.0
+                } else {
+                    r.bm25 / (r.bm25 + bm25_k)
+                };
+                r.score = alpha * n + (1.0 - alpha) * r.semantic;
+            }
+        }
+        Fusion::Rrf { .. } | Fusion::WeightedRrf { .. } => {
+            let (rrf_k, alpha) = rrf_params(fusion).unwrap();
+            let scale = rrf_k + 1.0;
+            let w_b = alpha;
+            let w_s = 1.0 - alpha;
+            for r in rows.iter_mut() {
+                let mut score = 0.0f32;
+                if r.sem_rank > 0 {
+                    score += w_s * scale / (rrf_k + r.sem_rank as f32);
+                }
+                if r.bm25_rank > 0 {
+                    score += w_b * scale / (rrf_k + r.bm25_rank as f32);
+                }
+                r.score = score.min(1.0);
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.segment.cmp(&b.segment))
+            .then(a.doc_id.cmp(&b.doc_id))
+    });
+    rows.truncate(k);
+}
+
 /// As [`merge_retrieve_ivf`], with the encoder pool restricted to documents
 /// `accept`ed (the query scope). The BM25 hits are expected to be in scope
 /// already, so fusion normalizes over in-scope candidates only.
@@ -1069,6 +1219,30 @@ pub fn segmented_fuse(
     segmented_fuse_inner(bm25_hits, sem_hits, stores, query, fusion, k, false)
 }
 
+/// As [`segmented_fuse`], returning [`DetailedHit`] records with exact 1-based
+/// BM25/semantic ranks and per-segment embedding-store presence for Stage-2A LTR.
+pub fn segmented_fuse_detailed(
+    bm25_hits: &[(usize, u32, f32)],
+    sem_hits: Vec<SegHybridHit>,
+    stores: &SegmentStores,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+) -> Vec<DetailedHit> {
+    segmented_fuse_inner_detailed(bm25_hits, sem_hits, stores, query, fusion, k, false)
+}
+
+/// As [`segmented_rerank`], returning [`DetailedHit`] records for Stage-2A LTR.
+pub fn segmented_rerank_detailed(
+    bm25_hits: &[(usize, u32, f32)],
+    stores: &SegmentStores,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+) -> Vec<DetailedHit> {
+    segmented_fuse_inner_detailed(bm25_hits, Vec::new(), stores, query, fusion, k, true)
+}
+
 fn segmented_fuse_inner(
     bm25_hits: &[(usize, u32, f32)],
     sem_hits: Vec<SegHybridHit>,
@@ -1078,146 +1252,120 @@ fn segmented_fuse_inner(
     k: usize,
     is_rerank: bool,
 ) -> Vec<SegHybridHit> {
+    segmented_fuse_inner_detailed(bm25_hits, sem_hits, stores, query, fusion, k, is_rerank)
+        .into_iter()
+        .map(|d| SegHybridHit {
+            segment: d.segment,
+            doc_id: d.doc_id,
+            score: d.score,
+            bm25: d.bm25,
+            semantic: d.semantic,
+        })
+        .collect()
+}
+
+fn segmented_fuse_inner_detailed(
+    bm25_hits: &[(usize, u32, f32)],
+    sem_hits: Vec<SegHybridHit>,
+    stores: &SegmentStores,
+    query: &[f32],
+    fusion: Fusion,
+    k: usize,
+    is_rerank: bool,
+) -> Vec<DetailedHit> {
     if k == 0 {
         return Vec::new();
     }
     let key = |si: usize, doc: u32| ((si as u64) << 32) | doc as u64;
-    let mut by_id: std::collections::HashMap<u64, (SegHybridHit, usize, usize)> =
+    let mut by_id: std::collections::HashMap<u64, DetailedHit> =
         std::collections::HashMap::new();
     let mut sem_pos = 0usize;
     for h in sem_hits {
         let sr = if h.semantic.is_finite() {
             sem_pos += 1;
-            sem_pos
+            sem_pos as u32
         } else {
             0
         };
-        by_id.insert(key(h.segment, h.doc_id), (h, 0, sr));
+        let has_store = stores.has_store(h.segment);
+        by_id.insert(
+            key(h.segment, h.doc_id),
+            DetailedHit {
+                segment: h.segment,
+                doc_id: h.doc_id,
+                score: h.score,
+                bm25: h.bm25,
+                semantic: h.semantic,
+                bm25_rank: 0,
+                sem_rank: sr,
+                has_sem_store: has_store,
+            },
+        );
     }
     let mut bm25_pos = 0usize;
     for &(si, doc_id, score) in bm25_hits {
         let br = if score.is_finite() && score > 0.0 {
             bm25_pos += 1;
-            bm25_pos
+            bm25_pos as u32
         } else {
             0
         };
+        let has_store = stores.has_store(si);
         by_id
             .entry(key(si, doc_id))
-            .and_modify(|(row, prev_br, _)| {
+            .and_modify(|row| {
                 row.bm25 = score;
-                *prev_br = br;
+                row.bm25_rank = br;
             })
-            .or_insert_with(|| {
-                (
-                    SegHybridHit {
-                        segment: si,
-                        doc_id,
-                        score: 0.0,
-                        bm25: score,
-                        semantic: stores.cosine(si, doc_id, query),
-                    },
-                    br,
-                    0,
-                )
+            .or_insert_with(|| DetailedHit {
+                segment: si,
+                doc_id,
+                score: 0.0,
+                bm25: score,
+                semantic: stores.cosine(si, doc_id, query),
+                bm25_rank: br,
+                sem_rank: 0,
+                has_sem_store: has_store,
             });
     }
 
-    let mut rows: Vec<SegHybridHit> = Vec::with_capacity(by_id.len());
-    let mut bm25_rank: Vec<usize> = Vec::with_capacity(by_id.len());
-    let mut sem_rank: Vec<usize> = Vec::with_capacity(by_id.len());
-    for (_, (hit, br, sr)) in by_id {
-        rows.push(hit);
-        bm25_rank.push(br);
-        sem_rank.push(sr);
-    }
+    let mut rows: Vec<DetailedHit> = by_id.into_values().collect();
     if rows.is_empty() {
         return Vec::new();
     }
-    match fusion {
-        Fusion::Weighted { alpha } => {
-            let alpha = sanitize_alpha(alpha, 0.0);
-            let (lo, hi) = min_max(rows.iter().filter(|r| r.bm25 > 0.0).map(|r| r.bm25));
-            let span = hi - lo;
-            for r in rows.iter_mut() {
-                let n = if r.bm25 <= 0.0 {
-                    0.0
-                } else if span <= f32::EPSILON {
-                    // All matched docs share one score (or there is a single
-                    // match): a lexical hit still outranks a non-match.
-                    1.0
-                } else {
-                    (r.bm25 - lo) / span
-                };
-                r.score = alpha * n + (1.0 - alpha) * r.semantic;
+    if is_rerank && rrf_params(fusion).is_some() {
+        // Match single-index `rerank` / `fuse_and_truncate`: re-sort BM25
+        // scores and rank finite semantic scores for segments with stores.
+        for r in rows.iter_mut() {
+            r.bm25_rank = 0;
+            r.sem_rank = 0;
+        }
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            cmp_score_desc(rows[a].bm25, rows[b].bm25)
+                .then(rows[a].segment.cmp(&rows[b].segment))
+                .then(rows[a].doc_id.cmp(&rows[b].doc_id))
+        });
+        let mut brank = 0u32;
+        for &i in &order {
+            if rows[i].bm25.is_finite() && rows[i].bm25 > 0.0 {
+                brank += 1;
+                rows[i].bm25_rank = brank;
             }
         }
-        Fusion::Saturated { alpha, bm25_k } => {
-            let alpha = sanitize_alpha(alpha, 0.0);
-            let bm25_k = if bm25_k.is_finite() { bm25_k.max(0.1) } else { 10.0 };
-            for r in rows.iter_mut() {
-                let n = if r.bm25 <= 0.0 {
-                    0.0
-                } else {
-                    r.bm25 / (r.bm25 + bm25_k)
-                };
-                r.score = alpha * n + (1.0 - alpha) * r.semantic;
-            }
-        }
-        Fusion::Rrf { .. } | Fusion::WeightedRrf { .. } => {
-            let (rrf_k, alpha) = rrf_params(fusion).unwrap();
-            if is_rerank {
-                // Match single-index `rerank` / `fuse_and_truncate`: re-sort BM25
-                // scores and rank finite semantic scores for segments with stores.
-                bm25_rank.fill(0);
-                sem_rank.fill(0);
-                let mut order: Vec<usize> = (0..rows.len()).collect();
-                order.sort_by(|&a, &b| {
-                    cmp_score_desc(rows[a].bm25, rows[b].bm25)
-                        .then(rows[a].segment.cmp(&rows[b].segment))
-                        .then(rows[a].doc_id.cmp(&rows[b].doc_id))
-                });
-                let mut brank = 0usize;
-                for &i in &order {
-                    if rows[i].bm25.is_finite() && rows[i].bm25 > 0.0 {
-                        brank += 1;
-                        bm25_rank[i] = brank;
-                    }
-                }
-                order.sort_by(|&a, &b| {
-                    cmp_score_desc(rows[a].semantic, rows[b].semantic)
-                        .then(rows[a].segment.cmp(&rows[b].segment))
-                        .then(rows[a].doc_id.cmp(&rows[b].doc_id))
-                });
-                let mut srank = 0usize;
-                for &i in &order {
-                    if stores.has_store(rows[i].segment) && rows[i].semantic.is_finite() {
-                        srank += 1;
-                        sem_rank[i] = srank;
-                    }
-                }
-            }
-            let scale = rrf_k + 1.0;
-            let w_b = alpha;
-            let w_s = 1.0 - alpha;
-            for (i, r) in rows.iter_mut().enumerate() {
-                let mut score = 0.0f32;
-                if sem_rank[i] > 0 {
-                    score += w_s * scale / (rrf_k + sem_rank[i] as f32);
-                }
-                if bm25_rank[i] > 0 {
-                    score += w_b * scale / (rrf_k + bm25_rank[i] as f32);
-                }
-                r.score = score.min(1.0);
+        order.sort_by(|&a, &b| {
+            cmp_score_desc(rows[a].semantic, rows[b].semantic)
+                .then(rows[a].segment.cmp(&rows[b].segment))
+                .then(rows[a].doc_id.cmp(&rows[b].doc_id))
+        });
+        let mut srank = 0u32;
+        for &i in &order {
+            if rows[i].has_sem_store && rows[i].semantic.is_finite() {
+                srank += 1;
+                rows[i].sem_rank = srank;
             }
         }
     }
-    rows.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(a.segment.cmp(&b.segment))
-            .then(a.doc_id.cmp(&b.doc_id))
-    });
-    rows.truncate(k);
+    score_detailed_hits(&mut rows, fusion, k);
     rows
 }

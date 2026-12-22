@@ -7,7 +7,7 @@
 //! Lives next to `embeddings.bin` / `ivf.bin` on the same `doc_id`s.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
@@ -139,6 +139,10 @@ impl PqIndex {
         self.m as usize
     }
 
+    pub fn num_docs(&self) -> u32 {
+        self.num_docs
+    }
+
     pub fn ks_used(&self) -> usize {
         self.ks_used as usize
     }
@@ -156,8 +160,9 @@ impl PqIndex {
         // accumulators per centroid row (FP adds are not associative; one
         // accumulator would chain them and block SIMD).
         for sm in 0..m {
-            let qlen = sub.min(query.len().saturating_sub(sm * sub));
-            let qsub = &query[sm * sub..sm * sub + qlen];
+            let start = (sm * sub).min(query.len());
+            let qlen = sub.min(query.len() - start);
+            let qsub = &query[start..start + qlen];
             for c in 0..KS {
                 let base = self.codebook_off + (sm * KS + c) * sub * 2;
                 let row = &self.mmap[base..base + qlen * 2];
@@ -311,10 +316,7 @@ fn write_pq(
     sub: usize,
     ks_used: usize,
 ) -> anyhow::Result<u64> {
-    let path = dir.join(PQ_FILE);
-    let mut w = BufWriter::new(
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?,
-    );
+    let mut w = crate::storage::AtomicFile::create(&dir.join(PQ_FILE))?;
     w.write_all(MAGIC)?;
     w.write_all(&VERSION.to_le_bytes())?;
     w.write_all(&(n as u32).to_le_bytes())?;
@@ -326,9 +328,7 @@ fn write_pq(
         w.write_all(&embeddings::f32_to_f16(*x).to_le_bytes())?;
     }
     w.write_all(codes)?;
-    w.flush()?;
-    drop(w);
-    Ok(std::fs::metadata(&path)?.len())
+    w.commit()
 }
 
 fn subspace_kmeans(

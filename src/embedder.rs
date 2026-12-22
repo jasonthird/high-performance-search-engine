@@ -143,6 +143,62 @@ pub fn model_path() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// Document token cap: [`MAX_SEQ`], or `HPS_EMBED_MAX_SEQ`.
+pub fn doc_max_seq() -> usize {
+    std::env::var("HPS_EMBED_MAX_SEQ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&c: &usize| c > 0)
+        .unwrap_or(MAX_SEQ)
+}
+
+/// Bump when the text handed to the document encoder, or how it is
+/// tokenized, changes for unchanged chunks: cached vectors are invalidated.
+const DOC_INPUT_VERSION: u32 = 1;
+
+/// A cheap content identity for a model file: its size plus a SHA-256 of
+/// its first and last MiB (the GGUF header and the last weights). Different
+/// models, or a re-trained one of the same shape, differ; a re-download of
+/// the same file does not.
+fn model_identity(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: u64 = 1 << 20;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open model {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let mut digest = Sha256::new();
+    let mut buf = Vec::with_capacity(WINDOW as usize);
+    (&mut file).take(WINDOW).read_to_end(&mut buf)?;
+    digest.update(&buf);
+    if len > WINDOW {
+        buf.clear();
+        file.seek(SeekFrom::Start(len.saturating_sub(WINDOW).max(WINDOW)))?;
+        file.read_to_end(&mut buf)?;
+        digest.update(&buf);
+    }
+    Ok(format!("{len}:{:x}", digest.finalize()))
+}
+
+fn recipe_hash(model: &str, max_seq: usize) -> u64 {
+    crate::hash::fnv1a(format!("{MODEL_ID}|{model}|{max_seq}|{DOC_INPUT_VERSION}").as_bytes())
+}
+
+/// The document *embedding recipe*: what decides a chunk's vector besides
+/// its text (model, token cap, input format). Returned with whether it is
+/// the default recipe, the only one older recipe-less caches and indexes
+/// can have been built with.
+pub fn embedding_recipe() -> anyhow::Result<(u64, bool)> {
+    let model = model_identity(&model_path()?)?;
+    let max_seq = doc_max_seq();
+    let release = crate::codeindex::cache_root().join("models").join(MODEL_FILE);
+    let default_model = match std::env::var_os("HIPS_MODEL_PATH").filter(|p| !p.is_empty()) {
+        None => true,
+        Some(_) => release.is_file() && model_identity(&release).is_ok_and(|r| r == model),
+    };
+    Ok((recipe_hash(&model, max_seq), default_model && max_seq == MAX_SEQ))
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
         Ok("0") | Ok("false") | Ok("off") => false,
@@ -174,11 +230,7 @@ impl Embedder {
         // overrides it for documents.
         let max_seq = match kind {
             EmbedUse::Query => MAX_QUERY_SEQ,
-            EmbedUse::Index => std::env::var("HPS_EMBED_MAX_SEQ")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&c: &usize| c > 0)
-                .unwrap_or(MAX_SEQ),
+            EmbedUse::Index => doc_max_seq(),
         };
 
         #[cfg(target_os = "macos")]
@@ -234,7 +286,13 @@ impl Embedder {
             }
             let vocab = crate::ggml::read_vocab(path)
                 .with_context(|| format!("read CodeRankEmbed vocabulary from {}", path.display()))?;
-            (None, vocab, None, false, DEFAULT_TOKEN_BUDGET_CPU)
+            // The compiled CoreML models always run a full padded batch, so
+            // fill it: the CPU budget would cap 512-token groups at 2 of 8 rows.
+            #[cfg(target_os = "macos")]
+            let budget = coreml.as_ref().map_or(DEFAULT_TOKEN_BUDGET_CPU, |cm| cm.doc_batch() * max_seq);
+            #[cfg(not(target_os = "macos"))]
+            let budget = DEFAULT_TOKEN_BUDGET_CPU;
+            (None, vocab, None, false, budget)
         };
         let tokenizer = WordPiece::from_gguf(&vocab.tokens, &vocab.token_types, vocab.unk, vocab.cls, vocab.sep);
 
@@ -277,7 +335,7 @@ impl Embedder {
             let root = std::env::var_os("HIPS_QUERY_CACHE_DIR").map(PathBuf::from)
                 .unwrap_or_else(|| crate::codeindex::cache_root().join("query-vectors"));
             let cache = (|| -> anyhow::Result<_> {
-                let recipe = serde_json::json!({"version":1,"model":MODEL_ID,
+                let recipe = serde_json::json!({"version":2,"model":MODEL_ID,
                     "model_sha256":crate::query_cache::model_digest(path)?,
                     "prefix":QUERY_PREFIX,"pooling":"cls","dimensions":CODERANK_DIM,
                     "max_tokens":max_seq,"backend":if embedder.coreml_active() { "coreml" } else { "ggml" },
@@ -364,7 +422,7 @@ impl Embedder {
         }
         self.query_model_calls.fetch_add(1, Ordering::Relaxed);
         let prefixed = format!("{QUERY_PREFIX}{query}");
-        let mut batch = self.embed_batch(&[prefixed.as_str()])?;
+        let mut batch = self.embed_capped(&[prefixed.as_str()], 1, false, self.query_cap())?;
         let vector = batch.pop().expect("one query");
         if let Ok(mut cache) = self.query_cache.lock() {
             cache.put(query.to_string(), vector.clone());
@@ -427,6 +485,26 @@ impl Embedder {
         batch: usize,
         bucket_by_length: bool,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_capped(texts, batch, bucket_by_length, self.max_seq)
+    }
+
+    /// Queries truncate at this instance's cap: [`MAX_QUERY_SEQ`] for the
+    /// CLI's query embedder, the document cap for the indexing embedder MCP
+    /// reuses. The two therefore differ on long queries (and keep separate
+    /// cache entries). Unifying them on the short cap was measured on the
+    /// OSS-issues bench (2026-12-15, 295 queries): MRR -0.009, S@1 -0.017,
+    /// so it is left a deliberate choice rather than forced either way.
+    fn query_cap(&self) -> usize {
+        self.max_seq
+    }
+
+    fn embed_capped(
+        &self,
+        texts: &[&str],
+        batch: usize,
+        bucket_by_length: bool,
+        max_seq: usize,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -438,7 +516,7 @@ impl Embedder {
         // Sync on macOS (CoreML's model handles are single-threaded).
         let tokens: Vec<Vec<u32>> = {
             use rayon::prelude::*;
-            let (tokenizer, max_seq) = (&self.tokenizer, self.max_seq);
+            let tokenizer = &self.tokenizer;
             texts.par_iter().map(|t| tokenizer.encode(t, max_seq)).collect()
         };
         if matches!(std::env::var("HPS_EMBED_PROFILE").as_deref(), Ok("1") | Ok("true")) {

@@ -62,6 +62,9 @@ const QUIET: Duration = Duration::from_millis(300);
 const TICK: Duration = Duration::from_millis(100);
 /// How often leases are re-read and reaped.
 const LEASE_CHECK: Duration = Duration::from_secs(2);
+/// First and longest wait before retrying a failed rebuild.
+const RETRY_MIN: Duration = Duration::from_secs(15);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 
 /// One session's claim on the watcher.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -439,8 +442,13 @@ fn live_leases_count(state: &Path) -> usize {
     read_leases(state).len()
 }
 
+/// Whether `index_dir` holds a searchable repository index. A segmented
+/// writer creates an empty `manifest.bin` as soon as it opens, long before
+/// the first build publishes anything, so that file alone would report a
+/// cold first build as ready (and searches would come back empty). A single
+/// layout's `meta.bin` only appears once an index is installed.
 pub fn index_exists(index_dir: &Path) -> bool {
-    index_dir.join("meta.bin").exists() || crate::segments::is_segmented(index_dir)
+    index_dir.join("meta.bin").exists() || crate::segments::has_segments(index_dir)
 }
 
 /// Release `session`'s lease. The watcher notices within a couple of
@@ -623,11 +631,12 @@ pub fn run_watch(root: &Path, opts: WatchOpts) -> anyhow::Result<()> {
     };
     let mut indexer = RepoIndexer::new(&root, &index_dir, build)?;
 
-    let rebuild = |status: &mut Status, indexer: &RepoIndexer, why: &str| {
+    // Returns whether the build succeeded.
+    let rebuild = |status: &mut Status, indexer: &RepoIndexer, why: &str| -> bool {
         status.state = "indexing".to_string();
         write_status(&state, status);
         let started = Instant::now();
-        match indexer.build() {
+        let ok = match indexer.build() {
             Ok(m) => {
                 status.rebuilds += 1;
                 status.last_rebuild = now_secs();
@@ -637,19 +646,38 @@ pub fn run_watch(root: &Path, opts: WatchOpts) -> anyhow::Result<()> {
                     "{why}: {} chunks from {} files in {:.2}s ({} encoded, {} cached)",
                     m.num_docs, m.num_files, status.last_rebuild_secs, m.encoded, m.cached
                 ));
+                true
             }
             Err(e) => {
                 status.last_error = Some(format!("{e:#}"));
                 log(&format!("{why} failed: {e:#}"));
+                false
             }
-        }
+        };
         status.state = "idle".to_string();
         status.events = watcher.events_seen();
         status.encoder_loaded = indexer.encoder_loaded();
         write_status(&state, status);
+        ok
     };
 
-    rebuild(&mut status, &indexer, "initial build");
+    // A failed build (encoder unavailable offline, disk full) consumed the
+    // dirty flag, so without a retry the index would stay stale until some
+    // unrelated edit. Retry with backoff; a successful build resets it.
+    let mut retry_backoff = RETRY_MIN;
+    let mut retry_at: Option<Instant> = None;
+    let mut schedule_retry = |ok: bool, retry_at: &mut Option<Instant>| {
+        if ok {
+            retry_backoff = RETRY_MIN;
+            *retry_at = None;
+        } else {
+            *retry_at = Some(Instant::now() + retry_backoff);
+            retry_backoff = (retry_backoff * 2).min(RETRY_MAX);
+        }
+    };
+
+    let ok = rebuild(&mut status, &indexer, "initial build");
+    schedule_retry(ok, &mut retry_at);
     let mut last_activity = Instant::now();
     let mut last_lease_check = Instant::now();
     let mut leaseless_since: Option<Instant> = None;
@@ -674,7 +702,14 @@ pub fn run_watch(root: &Path, opts: WatchOpts) -> anyhow::Result<()> {
                 }
             }
             watcher.take_dirty();
-            rebuild(&mut status, &indexer, "reindex");
+            let ok = rebuild(&mut status, &indexer, "reindex");
+            schedule_retry(ok, &mut retry_at);
+            last_activity = Instant::now();
+            continue;
+        }
+        if retry_at.is_some_and(|at| Instant::now() >= at) {
+            let ok = rebuild(&mut status, &indexer, "retry after failed build");
+            schedule_retry(ok, &mut retry_at);
             last_activity = Instant::now();
             continue;
         }

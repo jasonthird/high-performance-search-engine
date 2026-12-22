@@ -24,6 +24,7 @@
 //! with many unique terms and Block-Max WAND otherwise.
 
 use crate::block_max_wand::{Cursor, SearchHit, SearchStats, TopK};
+#[cfg(test)]
 use crate::bm25;
 use crate::indexer::SearchableIndex;
 
@@ -78,7 +79,6 @@ pub fn search<I: SearchableIndex + ?Sized>(
         })
         .collect();
 
-    let avg_doc_len = index.avg_doc_len();
     let n = cursors.len();
     let mut top_k = TopK::new(k);
     // First essential list: grows monotonically as the threshold rises.
@@ -123,12 +123,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
         let mut score = 0.0f64;
         for cursor in cursors.iter_mut() {
             if cursor.doc_id() == candidate {
-                score += bm25::term_contribution(
-                    cursor.idf(),
-                    cursor.current_tf(),
-                    doc_len,
-                    avg_doc_len,
-                ) as f64;
+                score += cursor.contribution(doc_len) as f64;
                 cursor.next(&mut stats);
             }
         }
@@ -147,12 +142,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
                 cursor.seek(candidate, &mut stats);
             }
             if cursor.doc_id() == candidate {
-                score += bm25::term_contribution(
-                    cursor.idf(),
-                    cursor.current_tf(),
-                    doc_len,
-                    avg_doc_len,
-                ) as f64;
+                score += cursor.contribution(doc_len) as f64;
                 cursor.next(&mut stats);
             }
         }

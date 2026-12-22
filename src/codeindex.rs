@@ -50,13 +50,21 @@ pub struct Manifest {
     /// fingerprints alone would call the old boundaries current.
     #[serde(default)]
     pub chunker: u32,
+    /// The embedding recipe (`embedder::embedding_recipe`) of the vectors;
+    /// `None` for lexical indexes and for ones built before it was recorded
+    /// (which only the default recipe produced). A different recipe forces
+    /// every vector to be re-encoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_recipe: Option<u64>,
 }
 
 /// Bumped whenever chunk boundaries or names can change for unchanged
 /// files: 1 was the keyword heuristic, 2 added tree-sitter grammars, 3/4
 /// added heading-aware prose chunks, byte-bounded windows for files with
-/// no declarations, folded `impl` headers and merged bodyless one-liners.
-pub const CHUNKER_VERSION: u32 = if cfg!(feature = "treesitter") { 4 } else { 3 };
+/// no declarations, folded `impl` headers and merged bodyless one-liners;
+/// 5/6 stopped emitting code-mode stopword identifiers (`self`, `return`)
+/// as postings, so every segment of an index uses one tokenizer policy.
+pub const CHUNKER_VERSION: u32 = if cfg!(feature = "treesitter") { 6 } else { 5 };
 
 impl Manifest {
     /// A manifest for an index that does not exist yet: what the MCP server
@@ -73,6 +81,7 @@ impl Manifest {
             tree_fingerprint: 0,
             files: Vec::new(),
             chunker: CHUNKER_VERSION,
+            embedding_recipe: None,
         }
     }
 }
@@ -84,6 +93,10 @@ pub struct FileRecord {
     pub len: u64,
     pub mtime_ns: u128,
     pub chunk_ids: Vec<String>,
+    /// Chunked by the heuristic only because the file's grammar failed to
+    /// load; re-chunked once the grammar is available again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grammar_fallback: bool,
 }
 
 impl Manifest {
@@ -228,6 +241,23 @@ pub fn find_ancestor_index(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+#[cfg(feature = "treesitter")]
+fn grammar_fallback(rel: &str) -> bool {
+    crate::treesit::grammar_fallback(rel)
+}
+#[cfg(not(feature = "treesitter"))]
+fn grammar_fallback(_rel: &str) -> bool {
+    false
+}
+#[cfg(feature = "treesitter")]
+fn grammar_available(rel: &str) -> bool {
+    crate::treesit::grammar_available(rel)
+}
+#[cfg(not(feature = "treesitter"))]
+fn grammar_available(_rel: &str) -> bool {
+    false
+}
+
 pub(crate) fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("CSEARCH_CACHE_DIR") {
         return PathBuf::from(dir);
@@ -280,6 +310,8 @@ pub struct RepoIndexer {
     /// otherwise dominate an incremental rebuild.
     #[cfg(feature = "semantic")]
     embedder: std::cell::OnceCell<crate::embedder::Embedder>,
+    #[cfg(feature = "semantic")]
+    recipe: std::cell::OnceCell<(u64, bool)>,
 }
 
 impl RepoIndexer {
@@ -297,7 +329,61 @@ impl RepoIndexer {
             progress: None,
             #[cfg(feature = "semantic")]
             embedder: std::cell::OnceCell::new(),
+            #[cfg(feature = "semantic")]
+            recipe: std::cell::OnceCell::new(),
         })
+    }
+
+    /// The embedding recipe vectors are encoded under, and whether it is the
+    /// default one (see `embedder::embedding_recipe`).
+    #[cfg(feature = "semantic")]
+    fn recipe(&self) -> anyhow::Result<(u64, bool)> {
+        if let Some(r) = self.recipe.get() {
+            return Ok(*r);
+        }
+        let r = crate::embedder::embedding_recipe()?;
+        let _ = self.recipe.set(r);
+        Ok(r)
+    }
+
+    /// The recipe to record in `repo.json`: none for a lexical index.
+    fn manifest_recipe(&self) -> Option<u64> {
+        #[cfg(feature = "semantic")]
+        if self.opts.embed {
+            return self.recipe().ok().map(|(r, _)| r);
+        }
+        None
+    }
+
+    /// The installed index's vectors were encoded under another recipe
+    /// (a different model or `HPS_EMBED_MAX_SEQ`), so none can be kept.
+    fn recipe_changed(&self) -> bool {
+        #[cfg(feature = "semantic")]
+        if self.opts.embed {
+            let Ok(prev) = Manifest::load(&self.index_dir) else { return false };
+            if !prev.embedded {
+                return false;
+            }
+            // Unknown here (model unavailable): the encoder load reports it.
+            let Ok((current, is_default)) = self.recipe() else { return false };
+            return match prev.embedding_recipe {
+                Some(r) => r != current,
+                None => !is_default,
+            };
+        }
+        false
+    }
+
+    /// The content cache for the current recipe.
+    #[cfg(feature = "semantic")]
+    fn load_cache(&self) -> anyhow::Result<crate::embcache::EmbedCache> {
+        let (recipe, is_default) = self.recipe()?;
+        Ok(crate::embcache::EmbedCache::load(
+            &self.index_dir,
+            crate::embeddings::CODERANK_DIM,
+            recipe,
+            is_default,
+        ))
     }
 
     /// Receive build progress until replaced or cleared.
@@ -445,7 +531,12 @@ impl RepoIndexer {
         if !self.opts.embed || !self.index_dir.join("repo.json").exists() {
             return Ok(Vec::new());
         }
-        Ok(crate::searcher::AnyIndex::open(&self.index_dir)?.invalid_embedding_ids())
+        let index = crate::searcher::AnyIndex::open(&self.index_dir)?;
+        if self.recipe_changed() {
+            self.log("embedding recipe changed (model or token cap): re-encoding every chunk".to_string());
+            return Ok(index.live_ids());
+        }
+        Ok(index.invalid_embedding_ids())
     }
 
     /// As [`Self::build`], but forcing the IVF/PQ quantizer to be retrained.
@@ -465,13 +556,21 @@ impl RepoIndexer {
         // Byte-identical tree: nothing downstream can change, so the only
         // cost of an up-to-date `index-repo` is the walk itself.
         let tree_fingerprint = repo::fingerprint(&files);
-        let repair = !self.invalid_embedding_ids()?.is_empty();
+        // An index that no longer opens (truncated meta.bin, an older format)
+        // is exactly what this staged rebuild replaces: treat a failed probe
+        // as "repair needed" instead of aborting the one path that fixes it.
+        let repair = self.invalid_embedding_ids().map_or(true, |ids| !ids.is_empty());
         if !retrain && !repair {
             if let Ok(existing) = Manifest::load(&self.index_dir) {
                 if existing.tree_fingerprint == tree_fingerprint
                     && existing.tree_fingerprint != 0
                     && existing.embedded == self.opts.embed
                     && existing.chunker == CHUNKER_VERSION
+                    // A lexical build skips the embedding probe above, so
+                    // check here that the installed index still opens.
+                    && !crate::segments::is_segmented(&self.index_dir)
+                    && crate::searcher::AnyIndex::open(&self.index_dir)
+                        .is_ok_and(|i| i.as_single().is_some_and(|disk| disk.fields().is_some()))
                 {
                     self.log(format!(
                         "index up to date ({} chunks, fingerprint unchanged)",
@@ -529,6 +628,7 @@ impl RepoIndexer {
             tree_fingerprint,
             files: Vec::new(),
             chunker: CHUNKER_VERSION,
+            embedding_recipe: self.manifest_recipe(),
         };
         manifest.save(&staging)?;
         self.install(&staging)?;
@@ -594,11 +694,27 @@ impl RepoIndexer {
         if rechunk {
             self.log("chunker changed: re-chunking every file".to_string());
         }
+        // Files chunked heuristically because their grammar was unavailable
+        // (offline, say): re-chunk them once it loads.
+        let regrammar: HashSet<&str> = previous
+            .as_ref()
+            .map(|p| {
+                p.files
+                    .iter()
+                    .filter(|f| f.grammar_fallback && grammar_available(&f.path))
+                    .map(|f| f.path.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !regrammar.is_empty() {
+            self.log(format!("grammar now available: re-chunking {} files", regrammar.len()));
+        }
         if let Some(prev) = &previous {
             if prev.tree_fingerprint == tree_fingerprint
                 && prev.tree_fingerprint != 0
                 && prev.embedded == self.opts.embed
                 && !rechunk
+                && regrammar.is_empty()
                 && repair_ids.is_empty()
                 && !merge_pending
                 && reconcile_files.is_empty()
@@ -623,7 +739,7 @@ impl RepoIndexer {
         let current: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
         for file in &files {
             match prev_files.get(file.rel.as_str()) {
-                Some(prev) if !rechunk && !repair_files.contains(file.rel.as_str()) && !reconcile_files.contains(&file.rel) && prev.len == file.len && prev.mtime_ns == file.mtime_ns => {
+                Some(prev) if !rechunk && !regrammar.contains(file.rel.as_str()) && !repair_files.contains(file.rel.as_str()) && !reconcile_files.contains(&file.rel) && prev.len == file.len && prev.mtime_ns == file.mtime_ns => {
                     records.push((*prev).clone());
                 }
                 _ => changed.push(file),
@@ -672,6 +788,7 @@ impl RepoIndexer {
                 len: file.len,
                 mtime_ns: file.mtime_ns,
                 chunk_ids: new_docs.iter().map(|d| d.id.clone()).collect(),
+                grammar_fallback: grammar_fallback(&file.rel),
             });
             upserts.extend(new_docs);
         }
@@ -708,6 +825,7 @@ impl RepoIndexer {
             tree_fingerprint,
             files: records,
             chunker: CHUNKER_VERSION,
+            embedding_recipe: self.manifest_recipe(),
         };
         manifest.save(&self.index_dir)?;
         std::fs::remove_file(self.index_dir.join("build.pending"))
@@ -787,14 +905,13 @@ impl RepoIndexer {
         seg_dir: &Path,
         docs: &[crate::indexer::InputDoc],
     ) -> anyhow::Result<(usize, usize)> {
-        use crate::embcache::EmbedCache;
         use crate::embeddings::CODERANK_DIM;
 
         let texts: Vec<String> = docs
             .iter()
             .map(|d| format!("{}\n{}", d.title, d.body))
             .collect();
-        let mut cache = EmbedCache::load(&self.index_dir, CODERANK_DIM);
+        let mut cache = self.load_cache()?;
         let (keys, vectors, encoded, cached) = self.encode_cached(&mut cache, &texts, 256, false)?;
         crate::embeddings::write_f16(seg_dir, CODERANK_DIM as u32, &vectors)?;
         write_keys(seg_dir, &keys)?;
@@ -862,7 +979,7 @@ impl RepoIndexer {
         if self.opts.embed {
             let pre = crate::segments::SegmentedIndex::open(&self.index_dir)?;
             #[cfg(feature = "semantic")]
-            let mut cache = crate::embcache::EmbedCache::load(&self.index_dir, crate::embeddings::CODERANK_DIM);
+            let mut cache = self.load_cache()?;
             #[cfg(feature = "semantic")]
             let mut cache_changed = false;
             for (si, name) in pre.segment_names().iter().enumerate() {
@@ -917,10 +1034,9 @@ impl RepoIndexer {
     fn rebuild_segment_vectors(&self, seg_dir: &Path, keys: &[u64]) -> anyhow::Result<()> {
         use std::collections::HashSet;
 
-        use crate::embcache::EmbedCache;
         use crate::embeddings::CODERANK_DIM;
 
-        let mut cache = EmbedCache::load(&self.index_dir, CODERANK_DIM);
+        let mut cache = self.load_cache()?;
         let mut vectors = Vec::with_capacity(keys.len());
         for key in keys {
             vectors.push(
@@ -986,12 +1102,11 @@ impl RepoIndexer {
     ) -> anyhow::Result<(usize, usize)> {
         use std::collections::HashSet;
 
-        use crate::embcache::EmbedCache;
         use crate::embeddings::CODERANK_DIM;
 
         // The cache lives with the installed index, not the staging dir, so
         // it survives across rebuilds.
-        let mut cache = EmbedCache::load(&self.index_dir, CODERANK_DIM);
+        let mut cache = self.load_cache()?;
         let (keys, vectors, encoded, cached) = self.encode_cached(&mut cache, texts, 64, true)?;
         let n = texts.len();
 
@@ -1337,7 +1452,7 @@ mod merge_recovery_tests {
         let key = crate::embcache::key_for(&format!("{}\n{}", doc.title, doc.body));
         let mut vector = vec![0.0; crate::embeddings::CODERANK_DIM];
         vector[0] = 1.0;
-        let mut cache = crate::embcache::EmbedCache::new(vector.len());
+        let mut cache = indexer.load_cache().unwrap();
         cache.insert(key, &vector);
         cache.save(&indexer.index_dir).unwrap();
         indexer.embed_segment(&indexer.index_dir.join(segment), &[doc.clone()]).unwrap();
@@ -1365,7 +1480,7 @@ mod merge_recovery_tests {
             embed: true, segmented: true, quiet: true, ..Default::default()
         }).unwrap();
         let docs = repo::docs_from_chunks(repo::chunk_files(&repo::walk(&root).unwrap()).unwrap()).unwrap();
-        let mut cache = crate::embcache::EmbedCache::new(crate::embeddings::CODERANK_DIM);
+        let mut cache = indexer.load_cache().unwrap();
         let mut vector = vec![0.0; crate::embeddings::CODERANK_DIM]; vector[0] = 1.0;
         for doc in &docs {
             cache.insert(crate::embcache::key_for(&format!("{}\n{}", doc.title, doc.body)), &vector);
@@ -1416,7 +1531,7 @@ mod merge_recovery_tests {
                         InputDoc { id: "removed.toml:1-1".into(), title: "removed file".into(), body: "old permission".into() },
                     ];
                     let name = writer.upsert_documents_full(&docs).unwrap().new_segment.unwrap().0;
-                    let mut cache = crate::embcache::EmbedCache::load(&indexer.index_dir, crate::embeddings::CODERANK_DIM);
+                    let mut cache = indexer.load_cache().unwrap();
                     let mut vector = vec![0.0; crate::embeddings::CODERANK_DIM]; vector[0] = 1.0;
                     for doc in &docs {
                         cache.insert(crate::embcache::key_for(&format!("{}\n{}", doc.title, doc.body)), &vector);

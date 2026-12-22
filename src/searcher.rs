@@ -81,8 +81,46 @@ pub struct AnyIndex {
     pq: Option<crate::pq::PqIndex>,
 }
 
+/// Whether a vector-derived sidecar (IVF, PQ) covers exactly the rows of
+/// `embeddings.bin`; warns and rejects it otherwise, and rejects it without
+/// a warning when there are no (valid) vectors for it to index.
+fn sidecar_rows_match(name: &str, rows: u32, vec_rows: Option<u32>) -> bool {
+    match vec_rows {
+        None => false,
+        Some(expected) if expected != rows => {
+            eprintln!(
+                "warning: {name} has {rows} rows but embeddings.bin has {expected}; \
+                 ignoring stale sidecar (rebuild with --embed)"
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 impl AnyIndex {
     pub fn open(dir: &std::path::Path) -> anyhow::Result<Self> {
+        // A writer can publish a new manifest and delete the segments it
+        // retired while we are mid-way through opening the old ones: a
+        // missing segment file, or silently missing per-segment vectors.
+        // When the manifest changed under us, start over on the new one.
+        let stamp = || {
+            std::fs::metadata(dir.join(crate::segments::MANIFEST_FILE))
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()))
+        };
+        let mut attempt = 0;
+        loop {
+            let before = stamp();
+            let opened = Self::open_once(dir);
+            if stamp() == before || attempt == 4 {
+                return opened;
+            }
+            attempt += 1;
+        }
+    }
+
+    fn open_once(dir: &std::path::Path) -> anyhow::Result<Self> {
         let kind = if crate::segments::is_segmented(dir) {
             IndexKind::Segmented(crate::segments::SegmentedIndex::open(dir)?)
         } else {
@@ -106,8 +144,16 @@ impl AnyIndex {
             }
             (_, e) => e,
         };
-        let ivf = crate::ivf::IvfIndex::open(dir).ok();
-        let pq = crate::pq::PqIndex::open(dir).ok();
+        // IVF and PQ are derived from embeddings.bin and carry their own row
+        // counts; a build interrupted between writing the vectors and these
+        // sidecars leaves ones that describe an older doc_id space.
+        let vec_rows = embeddings.as_ref().map(|e| e.num_docs());
+        let ivf = crate::ivf::IvfIndex::open(dir)
+            .ok()
+            .filter(|ivf| sidecar_rows_match("ivf.bin", ivf.num_docs(), vec_rows));
+        let pq = crate::pq::PqIndex::open(dir)
+            .ok()
+            .filter(|pq| sidecar_rows_match("pq.bin", pq.num_docs(), vec_rows));
         let seg_stores = match &kind {
             IndexKind::Segmented(seg) => {
                 let stores = seg
@@ -195,6 +241,23 @@ impl AnyIndex {
         }
     }
 
+    /// Every live document's external id.
+    pub fn live_ids(&self) -> Vec<String> {
+        use crate::indexer::SearchableIndex as _;
+        match &self.kind {
+            IndexKind::Single(disk) => {
+                (0..disk.num_docs() as u32).map(|id| disk.doc_summary(id).id).collect()
+            }
+            IndexKind::Segmented(seg) => (0..seg.segment_names().len())
+                .flat_map(|si| {
+                    (0..seg.num_docs_in(si))
+                        .filter(move |&id| seg.is_live(si, id))
+                        .map(move |id| seg.doc_summary_in(si, id).id)
+                })
+                .collect(),
+        }
+    }
+
     /// True when some form of vector search is available (single-index
     /// sidecar or per-segment stores).
     pub fn has_vectors(&self) -> bool {
@@ -231,11 +294,119 @@ impl AnyIndex {
     }
 
     /// Global document frequency of a term (0 if it matches nothing).
-    fn term_df(&self, term: &str) -> u32 {
+    pub fn term_df(&self, term: &str) -> u32 {
         match &self.kind {
             IndexKind::Single(index) => index.term_df(term),
             IndexKind::Segmented(index) => index.term_df(term),
         }
+    }
+
+    /// Global document frequency accumulated in `u64` (matches production
+    /// segmented BM25 IDF accumulation without `u32` overflow).
+    pub fn term_df_u64(&self, term: &str) -> u64 {
+        match &self.kind {
+            IndexKind::Single(index) => index.term_df(term) as u64,
+            IndexKind::Segmented(index) => index.term_df_u64(term),
+        }
+    }
+
+    /// Returns true if `(segment, doc_id)` refers to a valid, live (non-tombstoned)
+    /// document in this index.
+    pub fn is_live_coord(&self, segment: usize, doc_id: u32) -> bool {
+        use crate::indexer::SearchableIndex as _;
+        match &self.kind {
+            IndexKind::Single(disk) => segment == 0 && (doc_id as usize) < disk.num_docs(),
+            IndexKind::Segmented(seg) => seg.is_live(segment, doc_id),
+        }
+    }
+
+    /// Tokenize `query` with this index's exact indexing flags (`remove_stopwords`,
+    /// `code_mode`), deduplicating while preserving first-seen order.
+    pub fn tokenize_query_unique(&self, query: &str) -> Vec<String> {
+        let tokenizer = Tokenizer::with_flags(self.remove_stopwords(), self.code_mode());
+        let mut seen = std::collections::HashSet::new();
+        tokenizer
+            .tokenize(query)
+            .into_iter()
+            .filter(|t| seen.insert(t.clone()))
+            .collect()
+    }
+
+    /// Global BM25 IDF for `term` under this index's live document count.
+    /// Returns `0.0` when `num_docs == 0` or `df == 0`.
+    pub fn global_term_idf(&self, term: &str) -> f32 {
+        let n_docs = self.num_docs() as usize;
+        if n_docs == 0 {
+            return 0.0;
+        }
+        let df = self.term_df_u64(term) as usize;
+        if df == 0 {
+            0.0
+        } else {
+            crate::bm25::idf(n_docs, df)
+        }
+    }
+
+    /// Look up exact per-document term presence and IDF coverage over live
+    /// `docs` (`(segment, doc_id)`) for `terms_with_idf` using mmap'd postings
+    /// lists (zero filesystem reads, deterministic `f64` IDF accumulation).
+    /// Non-live (tombstoned) or out-of-range coordinates always return `(0, 0.0)`.
+    /// Returns `(matched_term_count, matched_idf_sum)` aligned with `docs`.
+    pub fn query_term_coverage(
+        &self,
+        terms_with_idf: &[(String, f32)],
+        docs: &[(usize, u32)],
+    ) -> Vec<(u32, f64)> {
+        use crate::indexer::SearchableIndex as _;
+        let n = docs.len();
+        let mut out = vec![(0u32, 0.0f64); n];
+        if n == 0 || terms_with_idf.is_empty() {
+            return out;
+        }
+        // Group live candidate indices by segment, sorted ascending by doc_id.
+        let mut by_seg: std::collections::BTreeMap<usize, Vec<(u32, usize)>> =
+            std::collections::BTreeMap::new();
+        for (orig_idx, &(seg, doc_id)) in docs.iter().enumerate() {
+            if self.is_live_coord(seg, doc_id) {
+                by_seg.entry(seg).or_default().push((doc_id, orig_idx));
+            }
+        }
+        if by_seg.is_empty() {
+            return out;
+        }
+        for list in by_seg.values_mut() {
+            list.sort_unstable_by_key(|&(doc_id, _)| doc_id);
+        }
+
+        let mut tfs = vec![0u32; n];
+        let mut block_buf = Vec::with_capacity(crate::postings::DEFAULT_BLOCK_SIZE);
+        for (term, idf) in terms_with_idf {
+            tfs.fill(0);
+            match &self.kind {
+                IndexKind::Single(disk) => {
+                    if let Some(sorted) = by_seg.get(&0) {
+                        if let Some(tp) = disk.term_postings(term) {
+                            tp.lookup_tfs_sorted(sorted, &mut tfs, &mut block_buf);
+                        }
+                    }
+                }
+                IndexKind::Segmented(seg) => {
+                    for (&si, sorted) in &by_seg {
+                        if let Some(tp) = seg.term_postings_in(si, term) {
+                            tp.lookup_tfs_sorted(sorted, &mut tfs, &mut block_buf);
+                        }
+                    }
+                }
+            }
+            let idf64 = *idf as f64;
+            for (i, &tf) in tfs.iter().enumerate() {
+                if tf > 0 {
+                    out[i].0 += 1;
+                    out[i].1 += idf64;
+                }
+            }
+        }
+        out
     }
 
     /// The spelling corrector, built from the full vocabulary on first use.
@@ -351,7 +522,8 @@ impl AnyIndex {
             cache.push(entry);
             return (scope, true);
         }
-        let scope = Arc::new(self.scope(&|path: &str| crate::repo::path_glob_match(glob, path)));
+        let matches = crate::repo::path_glob_matcher(glob);
+        let scope = Arc::new(self.scope(&|path: &str| matches(path)));
         if cache.len() >= SCOPE_CACHE_ENTRIES {
             cache.remove(0);
         }

@@ -41,7 +41,7 @@ pub trait SearchableIndex: Sync {
     fn code_mode(&self) -> bool {
         false
     }
-    /// Length in tokens of one document (the only per-doc fact scoring needs).
+    /// Unweighted token count across all fields.
     fn doc_len(&self, doc_id: u32) -> u32;
     /// External id and title of one document (only fetched for the top-k
     /// hits actually returned).
@@ -103,6 +103,8 @@ pub struct Index {
     /// term string -> term_id (term_id indexes into `posting_lists`).
     term_dict: HashMap<String, u32>,
     posting_lists: Vec<PostingList>,
+    #[serde(default)]
+    pub(crate) fields: Option<crate::bm25f::Fields>,
     /// Tokenizer setting used at index time; queries must match it.
     remove_stopwords: bool,
     /// Code-oriented analyzer used at index time; queries must match it.
@@ -193,11 +195,17 @@ impl SearchableIndex for Index {
     }
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
-        let list = self.posting_list_for(term)?;
+        let slot = self.term_id(term)?;
+        let list = self.posting_list(slot);
         if list.postings.is_empty() {
             return None;
         }
         Some(TermPostings {
+            fields: self.fields.as_ref().map(|f| crate::bm25f::Term {
+                fields: f.view(),
+                slot,
+                avg: crate::bm25f::averages(f.totals, self.docs.len()),
+            }),
             idf: list.idf,
             avg_doc_len: self.avg_doc_len,
             df: list.df(),
@@ -348,9 +356,8 @@ impl IndexBuilder {
         let mut tokenized: Vec<TokenizedDoc> = chunk
             .par_iter()
             .map(|doc| {
-                // Title and body are indexed together as one searchable
-                // field, BM25F-lite style: a title occurrence counts as
-                // `title_weight` occurrences in the folded tf.
+                // Keep the folded posting even for code indexes. BM25F
+                // recovers body TF from the title occurrences stored below.
                 let mut ids: Vec<(u32, u32)> = Vec::new();
                 let mut doc_len = 0u32;
                 tokenizer.for_each_token(&doc.title, |t| {
@@ -391,6 +398,7 @@ impl IndexBuilder {
             remove_stopwords,
             code_mode,
             keep_embed_text,
+            title_weight,
             block_size,
             reorder,
             ..
@@ -471,7 +479,16 @@ impl IndexBuilder {
             })
             .collect();
 
+        let fields = code_mode.then(|| {
+            let tokenizer = Tokenizer::with_flags(remove_stopwords, true);
+            let mut fields = crate::bm25f::Fields::new(title_weight);
+            for doc in &docs {
+                fields.push(&doc.title, doc.doc_len, &tokenizer, |t| term_dict.get(t).copied());
+            }
+            fields
+        });
         Index {
+            fields,
             docs,
             avg_doc_len,
             term_dict,
@@ -621,18 +638,15 @@ pub fn build_index_from_jsonl_ex(
         builder.set_keep_embed_text(true);
     }
 
-    let mut lines: Vec<String> = Vec::with_capacity(INDEX_CHUNK_SIZE);
-    let mut line_no = 0usize;
-    let flush = |builder: &mut IndexBuilder,
-                 lines: &mut Vec<String>,
-                 first_line: usize|
-     -> anyhow::Result<()> {
+    // Each line keeps its 1-based number: blank lines are skipped, so a
+    // chunk offset plus a position would misreport where bad JSON is.
+    let mut lines: Vec<(usize, String)> = Vec::with_capacity(INDEX_CHUNK_SIZE);
+    let flush = |builder: &mut IndexBuilder, lines: &mut Vec<(usize, String)>| -> anyhow::Result<()> {
         let parsed: Vec<InputDoc> = lines
             .par_iter()
-            .enumerate()
-            .map(|(i, line)| {
+            .map(|(line_no, line)| {
                 serde_json::from_str::<InputDoc>(line)
-                    .with_context(|| format!("invalid JSON on line {}", first_line + i + 1))
+                    .with_context(|| format!("invalid JSON on line {line_no}"))
             })
             .collect::<anyhow::Result<_>>()?;
         builder.add_documents(&parsed);
@@ -640,23 +654,18 @@ pub fn build_index_from_jsonl_ex(
         Ok(())
     };
 
-    let mut chunk_start = 0usize;
-    for line in std::io::BufRead::lines(reader) {
+    for (i, line) in std::io::BufRead::lines(reader).enumerate() {
         let line = line.context("failed to read input")?;
-        line_no += 1;
         if line.trim().is_empty() {
             continue;
         }
-        if lines.is_empty() {
-            chunk_start = line_no - 1;
-        }
-        lines.push(line);
+        lines.push((i + 1, line));
         if lines.len() >= INDEX_CHUNK_SIZE {
-            flush(&mut builder, &mut lines, chunk_start)?;
+            flush(&mut builder, &mut lines)?;
         }
     }
     if !lines.is_empty() {
-        flush(&mut builder, &mut lines, chunk_start)?;
+        flush(&mut builder, &mut lines)?;
     }
     Ok(builder.finish())
 }

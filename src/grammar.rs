@@ -31,11 +31,9 @@ fn platform() -> Result<String> {
 }
 
 fn cache_dir(target: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("set XDG_CACHE_HOME or HOME for the grammar cache")?;
-    Ok(base.join("csearch/grammars").join(RELEASE).join(target))
+    // The same root as every other hips cache, so `CSEARCH_CACHE_DIR`
+    // (a sandbox redirecting the cache) covers grammars too.
+    Ok(crate::codeindex::cache_root().join("grammars").join(RELEASE).join(target))
 }
 
 pub(crate) fn load(name: &str) -> Result<LoadedGrammar> {

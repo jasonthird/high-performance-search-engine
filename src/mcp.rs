@@ -100,7 +100,7 @@ impl Server {
         }
         // An existing, loadable index is opened now. Anything else (absent,
         // pre-manifest, or a forced rebuild) is deferred to the first call.
-        let existing = if config.force_rebuild || !index_exists(&config.index_dir) {
+        let existing = if config.force_rebuild || !crate::daemon::index_exists(&config.index_dir) {
             None
         } else {
             Manifest::load(&config.index_dir).ok()
@@ -277,7 +277,7 @@ impl Server {
     fn on_tools_list(&self) -> Value {
         let hybrid = self.hybrid_enabled();
         let modes: Vec<&str> = if hybrid {
-            vec!["hybrid", "lexical", "semantic"]
+            vec!["hybrid", "lexical", "semantic", "lambdamart"]
         } else {
             vec!["lexical"]
         };
@@ -312,7 +312,7 @@ impl Server {
                         "mode": {
                             "type": "string",
                             "enum": modes,
-                            "description": "Retrieval mode. Defaults to the best available."
+                            "description": "Retrieval mode. Defaults to the best available. With embeddings, lambdamart reranks hybrid results using a learned model."
                         },
                         "path_glob": {
                             "type": "string",
@@ -562,10 +562,10 @@ impl Server {
             v.as_str().map(str::to_string).context("`path_glob` must be a string")
         ).transpose()?;
         let mode = args.get("mode").map(|v|
-            v.as_str().context("`mode` must be hybrid, semantic, or lexical")
+            v.as_str().context("`mode` must be hybrid, lambdamart, semantic, or lexical")
         ).transpose()?;
-        anyhow::ensure!(mode.is_none_or(|m| matches!(m, "hybrid" | "semantic" | "lexical")),
-            "`mode` must be hybrid, semantic, or lexical");
+        anyhow::ensure!(mode.is_none_or(|m| matches!(m, "hybrid" | "lambdamart" | "semantic" | "lexical")),
+            "`mode` must be hybrid, lambdamart, semantic, or lexical");
 
         let fresh_started = std::time::Instant::now();
         let repaired_embeddings = self.ensure_fresh(mode != Some("lexical"))?;
@@ -798,6 +798,7 @@ impl Server {
         let mut opts = self.config.search;
         opts.mode = match mode {
             Some("semantic") => crate::query::RankMode::Semantic,
+            Some("lambdamart") => crate::query::RankMode::LambdaMart,
             Some("rerank") => crate::query::RankMode::Rerank,
             _ => crate::query::RankMode::Hybrid,
         };
@@ -966,10 +967,6 @@ fn manifest_mtime(index_dir: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(index_dir.join(crate::codeindex::MANIFEST_FILE))
         .and_then(|m| m.modified())
         .ok()
-}
-
-fn index_exists(dir: &Path) -> bool {
-    dir.join("meta.bin").exists() || crate::segments::is_segmented(dir)
 }
 
 fn language_for(path: &str) -> &'static str {

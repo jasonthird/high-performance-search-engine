@@ -39,7 +39,7 @@ use crate::storage::{self, DiskIndex};
 use crate::tokenizer::Tokenizer;
 use crate::{bm25, maxscore};
 
-const MANIFEST_FILE: &str = "manifest.bin";
+pub(crate) const MANIFEST_FILE: &str = "manifest.bin";
 
 /// Queries with at least this many unique terms run MaxScore (mirrors the
 /// single-index searcher).
@@ -87,6 +87,7 @@ impl Segment {
 pub struct SegmentedIndex {
     manifest: Manifest,
     segments: Vec<Segment>,
+    field_avg: [f32; 4],
 }
 
 /// Per-segment adapter that scores under global statistics and hides
@@ -96,6 +97,7 @@ struct SegmentView<'a> {
     segment: &'a Segment,
     num_docs_global: usize,
     avg_doc_len_global: f32,
+    field_avg: [f32; 4],
     /// Global idf per query term (df summed across segments).
     idfs: &'a HashMap<String, f32>,
     remove_stopwords: bool,
@@ -149,9 +151,12 @@ impl SearchableIndex for SegmentView<'_> {
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
         let &idf = self.idfs.get(term)?;
-        self.segment
-            .index
-            .term_postings_with(term, idf, self.avg_doc_len_global)
+        let mut postings = self.segment.index
+            .term_postings_with(term, idf, self.avg_doc_len_global)?;
+        if let Some(term) = &mut postings.fields {
+            term.avg = self.field_avg;
+        }
+        Some(postings)
     }
 }
 
@@ -216,6 +221,13 @@ fn write_tombstones(dir: &Path, name: &str, words: &[u64]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Does this directory hold a segmented index with at least one published
+/// segment (unlike [`is_segmented`], false for a writer that has only
+/// just created its empty manifest)?
+pub fn has_segments(dir: &Path) -> bool {
+    is_segmented(dir) && read_manifest(dir).is_ok_and(|m| !m.segments.is_empty())
+}
+
 /// Does this directory hold a segmented index?
 /// `writer.lock` is held by another process. Typed so callers that can
 /// afford to wait (a rebuild racing the background watcher) can tell it
@@ -246,7 +258,9 @@ pub fn is_segmented(dir: &Path) -> bool {
 /// between them leaves the manifest's cached `live_docs`/`live_len` stale.
 /// The bitmaps are the source of truth, so both open paths recount from
 /// them and the counts self-heal.
-fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u32, u64) {
+fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u32, u64, [u64; 4]) {
+    let fields = index.fields();
+    let mut live = fields.map_or([0; 4], |f| f.totals);
     let mut dead = 0u32;
     let mut dead_len = 0u64;
     for (wi, &word) in deleted.iter().enumerate() {
@@ -256,28 +270,41 @@ fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u3
             let doc = wi as u32 * 64 + bit;
             if doc < entry.num_docs {
                 dead += 1;
-                dead_len += index.doc_len(doc) as u64;
+                let length = index.doc_len(doc);
+                dead_len += length as u64;
+                if let Some(f) = fields {
+                    let lengths = crate::bm25f::lengths(f.offsets[doc as usize], length);
+                    for (sum, n) in live.iter_mut().zip(lengths) {
+                        *sum -= n as u64;
+                    }
+                }
             }
             word &= word - 1;
         }
     }
-    (entry.num_docs - dead, entry.total_len - dead_len)
+    (entry.num_docs - dead, entry.total_len - dead_len, live)
 }
 
 impl SegmentedIndex {
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         let manifest = read_manifest(dir)?;
-        let segments = manifest
+        let mut totals = [0u64; 4];
+        let segments: Vec<Segment> = manifest
             .segments
             .iter()
             .map(|entry| {
-                let index = storage::load_index(&dir.join(&entry.name))?;
+                let mut index = storage::load_index(&dir.join(&entry.name))?;
                 let deleted = read_tombstones(dir, &entry.name, entry.num_docs)?;
+                index.restore_fields(manifest.title_weight);
                 // Trust the bitmaps, not the manifest's cached counts: a
                 // crash between tombstone and manifest writes leaves the
                 // cache stale, and global BM25 stats come from these.
                 let mut entry = entry.clone();
-                (entry.live_docs, entry.live_len) = recount_live(&entry, &index, &deleted);
+                let live;
+                (entry.live_docs, entry.live_len, live) = recount_live(&entry, &index, &deleted);
+                for (total, len) in totals.iter_mut().zip(live) {
+                    *total += len;
+                }
                 Ok(Segment {
                     entry,
                     index,
@@ -285,7 +312,9 @@ impl SegmentedIndex {
                 })
             })
             .collect::<anyhow::Result<_>>()?;
-        Ok(Self { manifest, segments })
+        let n = segments.iter().map(|s| s.entry.live_docs as usize).sum();
+        let field_avg = crate::bm25f::averages(totals, n);
+        Ok(Self { manifest, segments, field_avg })
     }
 
     pub fn num_segments(&self) -> usize {
@@ -311,7 +340,16 @@ impl SegmentedIndex {
     /// Global document frequency of a term (summed across all segments,
     /// tombstones included, matching the idf statistics used at search time).
     pub fn term_df(&self, term: &str) -> u32 {
-        self.segments.iter().map(|s| s.index.term_df(term)).sum()
+        self.term_df_u64(term).min(u32::MAX as u64) as u32
+    }
+
+    /// Global document frequency accumulated in `u64` (exact match to production
+    /// multi-segment BM25 IDF accumulation).
+    pub fn term_df_u64(&self, term: &str) -> u64 {
+        self.segments
+            .iter()
+            .map(|s| s.index.term_df(term) as u64)
+            .sum()
     }
 
     /// Stream (term, per-segment df) pairs across every segment. The same
@@ -377,6 +415,7 @@ impl SegmentedIndex {
                     segment,
                     num_docs_global,
                     avg_doc_len_global,
+                    field_avg: self.field_avg,
                     idfs: &idfs,
                     remove_stopwords,
                     allowed: scope.map(|s| s.segment_bits(si)),
@@ -475,11 +514,20 @@ impl SegmentedIndex {
     pub fn is_live(&self, segment: usize, doc_id: u32) -> bool {
         self.segments
             .get(segment)
-            .is_some_and(|s| !s.is_deleted(doc_id))
+            .is_some_and(|s| doc_id < s.entry.num_docs && !s.is_deleted(doc_id))
     }
 
     pub fn doc_summary_in(&self, segment: usize, doc_id: u32) -> DocSummary {
         self.segments[segment].index.doc_summary(doc_id)
+    }
+
+    /// Postings view for `term` inside a single segment (for fast O(log B)
+    /// per-candidate term-coverage lookups without disk reads).
+    pub fn term_postings_in(&self, segment: usize, term: &str) -> Option<crate::postings::TermPostings<'_>> {
+        self.segments
+            .get(segment)?
+            .index
+            .term_postings_with(term, 1.0, 1.0)
     }
 
     pub fn num_docs_in(&self, segment: usize) -> u32 {
@@ -615,7 +663,7 @@ impl SegmentedWriter {
                 continue;
             }
             let index = storage::load_index(&dir.join(&entry.name))?;
-            let (live_docs, live_len) = recount_live(entry, &index, &deleted);
+            let (live_docs, live_len, _) = recount_live(entry, &index, &deleted);
             if (live_docs, live_len) != (entry.live_docs, entry.live_len) {
                 (entry.live_docs, entry.live_len) = (live_docs, live_len);
                 healed = true;
@@ -1095,6 +1143,23 @@ impl SegmentedWriter {
         let num_terms = term_names.len();
         let (dict_groups, dict_bytes) =
             storage::front_code_dict(term_names.iter().map(|t| t.as_str()), num_terms);
+        // The merged dictionary has new slots. Rebuild field occurrences
+        // in the same live document order used for docs.bin.
+        let fields = self.manifest.code_mode.then(|| {
+            let mut fields = crate::bm25f::Fields::new(self.manifest.title_weight);
+            let tokenizer = Tokenizer::with_flags(self.manifest.remove_stopwords, true);
+            for ((index, _), map) in segments.iter().zip(&remap) {
+                for (doc, mapped) in map.iter().enumerate() {
+                    if mapped.is_some() {
+                        let id = doc as u32;
+                        fields.push(&index.doc_summary(id).title, index.doc_len(id), &tokenizer, |t| {
+                            term_names.binary_search_by(|name| name.as_str().cmp(t)).ok().map(|i| i as u32)
+                        });
+                    }
+                }
+            }
+            fields
+        });
         let meta = storage::MetaSections {
             avg_doc_len: if num_docs == 0 {
                 1.0
@@ -1117,7 +1182,7 @@ impl SegmentedWriter {
             block_min_lens,
             block_byte_offsets,
         };
-        storage::write_meta(&meta, (&dict_groups, &dict_bytes), &out_dir)?;
+        storage::write_meta(&meta, fields.as_ref(), (&dict_groups, &dict_bytes), &out_dir)?;
         if let Err(error) = prepare(&out_dir) {
             fs::remove_dir_all(&out_dir).ok();
             return Err(error);

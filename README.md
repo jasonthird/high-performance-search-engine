@@ -335,9 +335,11 @@ posting lists are sorted by `doc_id` and block metadata is computed last.
 a whole (so `getUserByOrganizationId` still matches exactly) and also
 split on camelCase, snake_case, SCREAMING_SNAKE_CASE, and dotted paths.
 
-`--title-weight N` (default 2) applies BM25F-lite field weighting: each
-title occurrence of a term counts as N occurrences in the folded tf, so
-title matches outrank otherwise-equal body matches. Set 1 to disable.
+Repository indexes and `--code` use [BM25F](docs/bm25f.md). Path, parent,
+symbol and body lengths are normalized independently. The three title
+fields use `--title-weight N` (default 2). The body has weight 1. Setting
+N to 1 gives all fields equal weight while retaining field normalization.
+Plain text indexes keep BM25 with each title occurrence counted N times.
 
 `--reorder` controls doc_id assignment: `none` (input order), `path` (sort
 by external id — clusters file paths/URLs), or `bp` (recursive graph
@@ -509,6 +511,27 @@ exact scans. Candidate dot products use the existing FP16 vectors; HNSW
 candidate selection is approximate. `--exact-vectors` requests exhaustive
 vector retrieval, while `--ann-ef 256` increases the graph search beam.
 
+For opt-in learned reranking, use a semantic build and an index with embeddings.
+
+```sh
+hips search --root . --mode lambdamart --query "where are stale segments removed" --top-k 10
+```
+
+MCP clients can pass `"mode": "lambdamart"` to `search_code`. Hybrid remains
+the default. The bundled model runs locally in Rust, with no extra download,
+Python runtime or index rebuild. It scores one chunk per file using 36
+features including token coverage, symbol matches and agreement between
+lexical and vector retrieval. For up to 10 distinct tokens after cleanup, the model can reorder
+all candidates. For longer queries, it can only lower the scores of
+unrequested tests, documentation and examples.
+
+Use the default weighted fusion, alpha 0.25, 200 candidates per retrieval
+method and a per-file cap of one. LambdaMART supports up to 50 results.
+The scoring pool stays fixed as `top_k` changes. Duplicate chunks fill
+unused slots in hybrid order. Learned scores are ranking values and should
+only be compared within the reranked portion of the same query.
+See [training and validation](docs/lambdamart.md) for details.
+
 New or compacted segments build graphs automatically at 8,192 vectors.
 Upgrade an existing segmented index without re-encoding with
 `hips build-ann --index <index-directory>`, then reopen readers. Missing or
@@ -647,8 +670,8 @@ one invocation if needed.
 If encoder initialization is still unavailable, default/hybrid search
 prints `using lexical BM25 only` to **stderr** and returns lexical results
 with exit 0. Missing embeddings or a build without the semantic feature also
-produce a visible fallback note, even without `-v`. Explicit `--mode semantic`
-and `--mode rerank` fail with exit 1 if semantic execution is unavailable.
+produce a visible fallback note, even without `-v`. Explicit `--mode semantic`,
+`--mode lambdamart` and `--mode rerank` fail with exit 1 if semantic execution is unavailable.
 A prediction failure after initialization exits 1 without printing results.
 JSONL stdout contains only results; fallback diagnostics go to stderr.
 Buffered C stdout from synchronous CoreML calls is redirected to stderr and
@@ -1469,7 +1492,7 @@ What this engine deliberately does not do:
   RAM-resident and approximate, with an explicit exact-vector fallback
 - no highlighting
 - relevance controls include title weighting, candidate pools,
-  and hybrid weighted/RRF fusion; no learned reranker or tuning service
+  hybrid weighted/RRF fusion and opt-in LambdaMART reranking
 
 ## License
 
