@@ -46,5 +46,8 @@ tree-sitter-asm = "0.24"
 tree-sitter-md = "0.5"
 
 [profile.release]
-strip = true
+# Not stripped: rustc's strip step leaves some dylibs with a misaligned
+# string table, which dyld on macOS 27 refuses to load ("mis-aligned LINKEDIT
+# string pool"). On macOS stripping saved no measurable size.
+strip = false
 
