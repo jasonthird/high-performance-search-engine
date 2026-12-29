@@ -1,20 +1,20 @@
-"""Paired BM25F quality benchmark. See docs/bm25f.md for inputs and commands."""
+"""One-vector lab: many ways to score the same chunks, on labeled searches.
+See docs/one-vector.md for the variants, inputs and commands."""
 import argparse
 import json
 import os
+import random
 import subprocess
 import tempfile
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from statistics import mean
 
 from bench_real_replay import git_archive_extract
-from bench_stage1 import paired_task_bootstrap, safe_extract_tar
+from bench_stage1 import safe_extract_tar
 
 DATA = Path("target/stage1-bench")
-OUTPUT = Path("target/bm25f/raw.jsonl")
 SUITES = ("real-replay", "usage-commits", "oss-issues")
 
 
@@ -33,7 +33,7 @@ def extract(item):
     q = queries[0]
     commit = q["base_commit"]
     assert all(r["base_commit"] == commit for r in queries)
-    temp = tempfile.TemporaryDirectory(prefix="hips_bm25f_")
+    temp = tempfile.TemporaryDirectory(prefix="hips_lab_")
     root = Path(temp.name)
     if suite == "oss-issues":
         archive = Path("target/horizon-rerank/snapshots") / f"{task}.tgz"
@@ -60,9 +60,10 @@ def build_worker():
     return worker
 
 
-def run(suites, output, *, candidates=False, depths_only=False, ltr=False):
+def run(jobs, output, *, cache=None, **fields):
+    """Score every query. `fields` select the worker's mode; `cache` replaces the
+    directory holding one embedding cache per repository."""
     output.parent.mkdir(exist_ok=True, parents=True)
-    jobs = tasks(suites)
     start = time.monotonic()
     cmd = [build_worker(), "--ignored", "--exact", "query::bm25f_bench::worker", "--nocapture"]
     env = dict(os.environ, HIPS_MODEL_OFFLINE="1", HIPS_NO_LOG="1")
@@ -71,14 +72,14 @@ def run(suites, output, *, candidates=False, depths_only=False, ltr=False):
                            text=True, env=env) as proc):
         pending = {}
         try:
-            for i, ((suite, _, task), queries) in enumerate(jobs):
+            for i, ((suite, repo, task), queries) in enumerate(jobs):
                 for j in range(i, min(i + 4, len(jobs))):
                     if j not in pending:
                         pending[j] = pool.submit(extract, jobs[j])
                 temp, req = pending.pop(i).result()
-                req["candidates"] = candidates
-                req["depths_only"] = depths_only
-                req["ltr"] = ltr
+                req.update(fields)
+                if cache:
+                    req["cache"] = str(cache / repo.replace("/", "__"))
                 with temp:
                     proc.stdin.write(json.dumps(req) + "\n")
                     proc.stdin.flush()
@@ -100,64 +101,58 @@ def run(suites, output, *, candidates=False, depths_only=False, ltr=False):
             raise RuntimeError("worker failed")
 
 
-def metrics(row, method):
-    scores = row["scores"][method]
-
-    def at(key, k):
-        return sum(0 < rank <= k for rank in scores[key])
-
-    rank = min(filter(bool, scores["hybrid"]), default=0)
-    return {
-        **{f"L{k}": int(at("lex", k) > 0) for k in (50, 200, 500, 1000)},
-        "union": int(any(scores["union"])),
-        **{f"H{k}": int(at("hybrid", k) > 0) for k in (1, 5, 20, 50)},
-        "MRR": 1 / rank if rank else 0.0,
-        "R200": at("lex", 200) / len(scores["lex"]),
-        "R50": at("hybrid", 50) / len(scores["hybrid"]),
-    }
+def metrics(ranks):
+    """MRR, hit@5 and recall@10 from the rank of each labeled file (0 = missed)."""
+    best = min(filter(bool, ranks), default=0)
+    return (1 / best if best else 0.0, float(0 < best <= 5),
+            sum(0 < r <= 10 for r in ranks) / len(ranks))
 
 
-def report(output):
+def report(output, suites, base, variants):
+    """Each variant against `base`, with 95% intervals from resampling tasks.
+    Without `variants`, show the best setting of each family: that choice was
+    made on these very queries, so it only means something on a dev suite."""
     with output.open() as f:
-        rows = list(map(json.loads, f))
-    for name in ("all", *SUITES, "holdout", "issue", "agent", "idq"):
-        group = [r for r in rows if name in ("all", r["suite"], r["mode"], r["split"])]
-        if not group:
-            continue
-        base = [metrics(r, "current") for r in group]
-        paired = ("L200", "union", "H5", "H50")
-        print(name, len(group), *base[0], *(f"{key} +/-" for key in paired))
-        for m in ("current", "title", "split", "symbol"):
-            scores = [metrics(r, m) for r in group]
-            values = []
-            for key in base[0]:
-                col = [s[key] for s in scores]
-                values.append(round(mean(col), 4) if key in ("MRR", "R200", "R50") else sum(col))
-            pairs = []
-            for key in paired:
-                diff = [s[key] - b[key] for s, b in zip(scores, base)]
-                pairs.append(f"{diff.count(1)}/{diff.count(-1)}")
-            print(f"{m:8}", *values, *pairs)
-        if name == "all":
-            for depth in (200, 500, 1000):
-                hits = sum(b["union"] or b[f"L{depth}"] for b in base)
-                print(f"current union with {depth} lexical and 200 semantic candidates: {hits}")
-            for m in ("title", "split", "symbol"):
-                scores = [metrics(r, m) for r in group]
-                for key in ("union", "H5", "H50", "MRR"):
-                    def items(data):
-                        return [(f"{r['suite']}/{r['task']}", s[key]) for r, s in zip(group, data)]
-                    ci = paired_task_bootstrap(items(scores), items(base))
-                    print(f"{m} {key} delta {ci['delta']:+.4f} "
-                          f"95% CI [{ci['ci_lo']:+.4f}, {ci['ci_hi']:+.4f}]")
+        rows = [r for r in map(json.loads, f) if r["suite"] in suites]
+    scores = {v: [metrics(r["scores"][v]) for r in rows] for v in rows[0]["scores"]}
+    if base not in scores:  # PCA runs have no previous-fusion variant
+        base = "sparse-max/0.25"
+    groups = defaultdict(list)
+    for i, r in enumerate(rows):
+        groups[r["suite"], r["task"]].append(i)
+    groups, rng = list(groups.values()), random.Random(0)
+    draws = [[i for g in rng.choices(groups, k=len(groups)) for i in g] for _ in range(1000)]
+
+    def mrr(v):
+        return sum(s[0] for s in scores[v]) / len(rows)
+
+    if not variants:
+        families = defaultdict(list)
+        for v in scores:
+            families[v.split("/")[0]].append(v)
+        variants = sorted((max(vs, key=mrr) for vs in families.values()), key=mrr, reverse=True)
+    print(f"{len(rows)} queries; dMRR is against {base}")
+    for v in variants:
+        delta = [s[0] - b[0] for s, b in zip(scores[v], scores[base])]
+        boot = sorted(sum(delta[i] for i in d) / len(d) for d in draws)
+        means = [sum(s[k] for s in scores[v]) / len(rows) for k in range(3)]
+        print(f"{v:28} MRR {means[0]:.4f} H5 {means[1]:.4f} R10 {means[2]:.4f} "
+              f"dMRR {sum(delta) / len(rows):+.4f} [{boot[25]:+.4f}, {boot[974]:+.4f}]")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
     parser.add_argument("--run", action="store_true", help="build and run. Omit to summarize only")
-    parser.add_argument("--suites", choices=SUITES, nargs="+", default=SUITES)
-    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--suites", choices=SUITES, nargs="+", default=SUITES[:2],
+                        help="tune on the first two, confirm on oss-issues")
+    parser.add_argument("--avg", type=json.loads, default=[8, 1.5, 3, 95],
+                        help="frozen token counts of path, parent, symbol, body")
+    parser.add_argument("--cache", type=Path, help="existing embedding caches (read only), for another model")
+    parser.add_argument("--limit", type=int, help="only the first N tasks")
+    parser.add_argument("--base", default="prod/0.25")
+    parser.add_argument("--variants", nargs="+", help="default: the best of each family")
     args = parser.parse_args()
     if args.run:
-        run(args.suites, args.output)
-    report(args.output)
+        run(tasks(args.suites)[:args.limit], args.output, cache=args.cache, joint=args.avg)
+    report(args.output, args.suites, args.base, args.variants)

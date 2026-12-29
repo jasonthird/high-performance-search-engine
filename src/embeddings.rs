@@ -42,6 +42,7 @@ pub struct EmbeddingStore {
     modified_ns: u128,
     graph_dir: std::path::PathBuf,
     graph: std::sync::OnceLock<Option<crate::hnsw::HnswIndex>>,
+    ivf: std::sync::OnceLock<Option<crate::ivf::IvfIndex>>,
     invalid_rows: std::sync::OnceLock<Vec<u32>>,
 }
 
@@ -91,6 +92,7 @@ impl EmbeddingStore {
             modified_ns,
             graph_dir: dir.to_path_buf(),
             graph: std::sync::OnceLock::new(),
+            ivf: std::sync::OnceLock::new(),
             invalid_rows: std::sync::OnceLock::new(),
         })
     }
@@ -140,6 +142,21 @@ impl EmbeddingStore {
                     }
                 },
             )
+            .as_ref()
+    }
+
+    /// Pruning data for lossless scans, loaded on the first `--ivf` query.
+    pub fn ivf(&self) -> Option<&crate::ivf::IvfIndex> {
+        self.ivf
+            .get_or_init(|| {
+                let path = self.graph_dir.join(crate::ivf::FILE);
+                if !path.exists() {
+                    return None;
+                }
+                crate::ivf::IvfIndex::open(&self.graph_dir, self)
+                    .inspect_err(|e| eprintln!("warning: {}: {e:#}; scoring every vector", path.display()))
+                    .ok()
+            })
             .as_ref()
     }
 

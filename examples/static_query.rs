@@ -19,7 +19,7 @@ mod experiment {
         embeddings::{self, CODERANK_DIM},
         indexer::{self, InputDoc},
         postings::DEFAULT_BLOCK_SIZE,
-        query::{self, PqMode, QueryEncoder, RankMode, SearchOpts},
+        query::{self, QueryEncoder, RankMode, SearchOpts},
         reorder::ReorderStrategy,
         searcher::AnyIndex,
         static_query::{GrowingQueryEncoder, StaticQueryEncoder, WordTable, SCHEMA},
@@ -125,7 +125,6 @@ mod experiment {
                 };
                 let opts = SearchOpts {
                     mode,
-                    pq: PqMode::Off,
                     ..SearchOpts::default()
                 };
                 let (run, backend, coverage) = match approximate {
@@ -370,7 +369,6 @@ mod experiment {
                     for mode in [RankMode::Semantic, RankMode::Hybrid] {
                         let opts = SearchOpts {
                             mode,
-                            pq: PqMode::Off,
                             exact_vectors: true,
                             ..SearchOpts::default()
                         };
@@ -386,16 +384,12 @@ mod experiment {
                         variants.insert(key, serde_json::json!({"hits":run.results.iter().map(|r| &r.id).collect::<Vec<_>>(),"total_ms":run.total_ms+encode_ms,"encode_ms":encode_ms}));
                     }
                 }
-                // The legacy BM25-then-cosine mode, and 50-chunk first-stage
-                // pools that external rerankers (scripts/bench_rerank.py) reorder.
+                // 50-chunk first-stage pools that external rerankers (scripts/bench_rerank.py) reorder.
                 let opts = |mode| SearchOpts {
                     mode,
-                    pq: PqMode::Off,
                     exact_vectors: true,
                     ..SearchOpts::default()
                 };
-                let run = query::run_ranked_with(&disk, &Fixed(&full), query, 20, &opts(RankMode::Rerank))?;
-                variants.insert("rerank_full", serde_json::json!({"hits":run.results.iter().map(|r| &r.id).collect::<Vec<_>>(),"total_ms":run.total_ms+full_ms,"encode_ms":full_ms}));
                 let hybrid = query::run_ranked_with(&disk, &Fixed(&full), query, 50, &opts(RankMode::Hybrid))?;
                 let semantic = query::run_ranked_with(&disk, &Fixed(&full), query, 50, &opts(RankMode::Semantic))?;
                 let pools = serde_json::json!({

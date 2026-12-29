@@ -61,9 +61,9 @@ pub enum IndexKind {
 /// corrector for query-time typo correction.
 pub struct AnyIndex {
     kind: IndexKind,
-    /// Per-segment embedding stores for a segmented index (None entries
-    /// for segments without an embeddings sidecar).
-    seg_stores: Option<crate::hybrid::SegmentStores>,
+    /// CodeRankEmbed rows per segment, `None` where the sidecar is missing.
+    /// A single index is one segment.
+    stores: Vec<Option<crate::embeddings::EmbeddingStore>>,
     invalid_key_segments: Vec<bool>,
     /// Built on the first query that contains an unmatched term; clean
     /// workloads never pay for it.
@@ -74,28 +74,6 @@ pub struct AnyIndex {
     /// Scopes of the globs most recently resolved on this handle, oldest
     /// first (see [`Self::scope_for_glob`]).
     scopes: Mutex<Vec<(String, Arc<DocScope>)>>,
-    /// Optional CodeRankEmbed sidecar; hybrid search no-ops without it.
-    embeddings: Option<crate::embeddings::EmbeddingStore>,
-    /// Optional IVF cluster inverted file (same doc_ids as postings).
-    ivf: Option<crate::ivf::IvfIndex>,
-    pq: Option<crate::pq::PqIndex>,
-}
-
-/// Whether a vector-derived sidecar (IVF, PQ) covers exactly the rows of
-/// `embeddings.bin`; warns and rejects it otherwise, and rejects it without
-/// a warning when there are no (valid) vectors for it to index.
-fn sidecar_rows_match(name: &str, rows: u32, vec_rows: Option<u32>) -> bool {
-    match vec_rows {
-        None => false,
-        Some(expected) if expected != rows => {
-            eprintln!(
-                "warning: {name} has {rows} rows but embeddings.bin has {expected}; \
-                 ignoring stale sidecar (rebuild with --embed)"
-            );
-            false
-        }
-        _ => true,
-    }
 }
 
 impl AnyIndex {
@@ -126,60 +104,30 @@ impl AnyIndex {
         } else {
             IndexKind::Single(Box::new(crate::storage::load_index(dir)?))
         };
-        let embeddings = crate::embeddings::EmbeddingStore::open(dir).ok();
         // A sidecar left behind by an older build maps rows to renumbered
         // doc_ids: silently wrong scores, or panics past the end. Drop it
         // (with a warning) rather than serve stale vectors.
-        let embeddings = match (&kind, embeddings) {
-            (IndexKind::Single(index), Some(store))
-                if store.num_docs() as usize != index.num_docs() =>
-            {
+        let open_store = |dir: &std::path::Path, docs: u32| {
+            let store = crate::embeddings::EmbeddingStore::open(dir).ok()?;
+            if store.num_docs() != docs {
                 eprintln!(
-                    "warning: embeddings.bin has {} rows but the index has {} docs; \
-                     ignoring stale vector sidecar (rebuild with --embed)",
+                    "warning: embeddings.bin in {} has {} rows for {docs} docs; \
+                     ignoring stale vector sidecar (rebuild with embeddings)",
+                    dir.display(),
                     store.num_docs(),
-                    index.num_docs()
                 );
-                None
+                return None;
             }
-            (_, e) => e,
+            Some(store)
         };
-        // IVF and PQ are derived from embeddings.bin and carry their own row
-        // counts; a build interrupted between writing the vectors and these
-        // sidecars leaves ones that describe an older doc_id space.
-        let vec_rows = embeddings.as_ref().map(|e| e.num_docs());
-        let ivf = crate::ivf::IvfIndex::open(dir)
-            .ok()
-            .filter(|ivf| sidecar_rows_match("ivf.bin", ivf.num_docs(), vec_rows));
-        let pq = crate::pq::PqIndex::open(dir)
-            .ok()
-            .filter(|pq| sidecar_rows_match("pq.bin", pq.num_docs(), vec_rows));
-        let seg_stores = match &kind {
-            IndexKind::Segmented(seg) => {
-                let stores = seg
-                    .segment_names()
-                    .iter()
-                    .enumerate()
-                    .map(|(si, name)| {
-                        let store = crate::embeddings::EmbeddingStore::open(&dir.join(name)).ok()?;
-                        if store.num_docs() != seg.num_docs_in(si) {
-                            eprintln!(
-                                "warning: segment {name} embeddings have {} rows for {} docs; \
-                                 ignoring stale vector sidecar",
-                                store.num_docs(),
-                                seg.num_docs_in(si)
-                            );
-                            return None;
-                        }
-                        Some(store)
-                    })
-                    .collect::<Vec<_>>();
-                stores
-                    .iter()
-                    .any(Option::is_some)
-                    .then_some(crate::hybrid::SegmentStores { stores })
-            }
-            IndexKind::Single(_) => None,
+        let stores = match &kind {
+            IndexKind::Segmented(seg) => seg
+                .segment_names()
+                .iter()
+                .enumerate()
+                .map(|(si, name)| open_store(&dir.join(name), seg.num_docs_in(si)))
+                .collect(),
+            IndexKind::Single(index) => vec![open_store(dir, index.num_docs() as u32)],
         };
         // Keys are needed for later compaction even when vectors themselves
         // are valid. An interrupted sidecar write must trigger repair too.
@@ -188,88 +136,79 @@ impl AnyIndex {
                 !std::fs::metadata(dir.join(name).join("keys.bin"))
                     .is_ok_and(|m| m.is_file() && m.len() == u64::from(seg.num_docs_in(si)) * 8)
             }).collect(),
-            IndexKind::Single(_) => Vec::new(),
+            IndexKind::Single(_) => vec![false],
         };
         Ok(Self {
             kind,
-            seg_stores,
+            stores,
             invalid_key_segments,
             spell: OnceLock::new(),
             paths: OnceLock::new(),
             scopes: Mutex::new(Vec::new()),
-            embeddings,
-            ivf,
-            pq,
         })
     }
 
-    pub fn embeddings(&self) -> Option<&crate::embeddings::EmbeddingStore> {
-        self.embeddings.as_ref()
+    /// Embedding rows per segment (one entry for a single index).
+    pub fn stores(&self) -> &[Option<crate::embeddings::EmbeddingStore>] {
+        &self.stores
     }
 
-    /// Per-segment embedding stores, present only for segmented indexes
-    /// that were built with embeddings.
-    pub fn segment_stores(&self) -> Option<&crate::hybrid::SegmentStores> {
-        self.seg_stores.as_ref()
+    pub fn num_segments(&self) -> usize {
+        self.stores.len()
+    }
+
+    /// The inverted index of one segment (segment 0 of a single index is
+    /// the index itself).
+    pub fn segment(&self, segment: usize) -> &crate::storage::DiskIndex {
+        match &self.kind {
+            IndexKind::Single(disk) => disk,
+            IndexKind::Segmented(seg) => seg.segment_index(segment),
+        }
+    }
+
+    /// Average token count of live documents, across segments.
+    pub fn avg_doc_len(&self) -> f32 {
+        match &self.kind {
+            IndexKind::Single(disk) => disk.avg_doc_len(),
+            IndexKind::Segmented(seg) => seg.global_stats().1,
+        }
+    }
+
+    /// Every live document of one segment.
+    fn live_in(&self, segment: usize) -> impl Iterator<Item = u32> + '_ {
+        (0..self.segment(segment).num_docs() as u32).filter(move |&doc| self.is_live_coord(segment, doc))
     }
 
     /// IDs whose live vector or merge-key metadata is missing or invalid. The row scan is cached
     /// by each immutable store; lexical callers need not pay for it.
     pub fn invalid_embedding_ids(&self) -> Vec<String> {
-        use crate::indexer::SearchableIndex as _;
-        match &self.kind {
-            IndexKind::Single(disk) => {
-                let ids = self.embeddings.as_ref().map(|e| e.invalid_rows().to_vec())
-                    .unwrap_or_else(|| (0..disk.num_docs() as u32).collect());
-                ids.into_iter().map(|id| disk.doc_summary(id).id).collect()
-            }
-            IndexKind::Segmented(seg) => {
-                let mut ids = Vec::new();
-                for si in 0..seg.segment_names().len() {
-                    let rows = if self.invalid_key_segments[si] {
-                        (0..seg.num_docs_in(si)).collect()
-                    } else {
-                        self.seg_stores.as_ref().and_then(|s| s.stores[si].as_ref())
-                            .map(|s| s.invalid_rows().to_vec())
-                            .unwrap_or_else(|| (0..seg.num_docs_in(si)).collect())
-                    };
-                    ids.extend(rows.into_iter().filter(|&id| seg.is_live(si, id))
-                        .map(|id| seg.doc_summary_in(si, id).id));
-                }
-                ids
+        let mut ids = Vec::new();
+        for (si, store) in self.stores.iter().enumerate() {
+            let disk = self.segment(si);
+            match store {
+                Some(store) if !self.invalid_key_segments[si] => ids.extend(
+                    store
+                        .invalid_rows()
+                        .iter()
+                        .filter(|&&doc| self.is_live_coord(si, doc))
+                        .map(|&doc| disk.doc_summary(doc).id),
+                ),
+                _ => ids.extend(self.live_in(si).map(|doc| disk.doc_summary(doc).id)),
             }
         }
+        ids
     }
 
     /// Every live document's external id.
     pub fn live_ids(&self) -> Vec<String> {
-        use crate::indexer::SearchableIndex as _;
-        match &self.kind {
-            IndexKind::Single(disk) => {
-                (0..disk.num_docs() as u32).map(|id| disk.doc_summary(id).id).collect()
-            }
-            IndexKind::Segmented(seg) => (0..seg.segment_names().len())
-                .flat_map(|si| {
-                    (0..seg.num_docs_in(si))
-                        .filter(move |&id| seg.is_live(si, id))
-                        .map(move |id| seg.doc_summary_in(si, id).id)
-                })
-                .collect(),
-        }
+        (0..self.num_segments())
+            .flat_map(|si| self.live_in(si).map(move |doc| self.segment(si).doc_summary(doc).id))
+            .collect()
     }
 
-    /// True when some form of vector search is available (single-index
-    /// sidecar or per-segment stores).
+    /// True when some form of vector search is available.
     pub fn has_vectors(&self) -> bool {
-        self.embeddings.is_some() || self.seg_stores.is_some()
-    }
-
-    pub fn ivf(&self) -> Option<&crate::ivf::IvfIndex> {
-        self.ivf.as_ref()
-    }
-
-    pub fn pq(&self) -> Option<&crate::pq::PqIndex> {
-        self.pq.as_ref()
+        self.stores.iter().any(Option::is_some)
     }
 
     pub fn kind(&self) -> &IndexKind {
@@ -345,68 +284,6 @@ impl AnyIndex {
         } else {
             crate::bm25::idf(n_docs, df)
         }
-    }
-
-    /// Look up exact per-document term presence and IDF coverage over live
-    /// `docs` (`(segment, doc_id)`) for `terms_with_idf` using mmap'd postings
-    /// lists (zero filesystem reads, deterministic `f64` IDF accumulation).
-    /// Non-live (tombstoned) or out-of-range coordinates always return `(0, 0.0)`.
-    /// Returns `(matched_term_count, matched_idf_sum)` aligned with `docs`.
-    pub fn query_term_coverage(
-        &self,
-        terms_with_idf: &[(String, f32)],
-        docs: &[(usize, u32)],
-    ) -> Vec<(u32, f64)> {
-        use crate::indexer::SearchableIndex as _;
-        let n = docs.len();
-        let mut out = vec![(0u32, 0.0f64); n];
-        if n == 0 || terms_with_idf.is_empty() {
-            return out;
-        }
-        // Group live candidate indices by segment, sorted ascending by doc_id.
-        let mut by_seg: std::collections::BTreeMap<usize, Vec<(u32, usize)>> =
-            std::collections::BTreeMap::new();
-        for (orig_idx, &(seg, doc_id)) in docs.iter().enumerate() {
-            if self.is_live_coord(seg, doc_id) {
-                by_seg.entry(seg).or_default().push((doc_id, orig_idx));
-            }
-        }
-        if by_seg.is_empty() {
-            return out;
-        }
-        for list in by_seg.values_mut() {
-            list.sort_unstable_by_key(|&(doc_id, _)| doc_id);
-        }
-
-        let mut tfs = vec![0u32; n];
-        let mut block_buf = Vec::with_capacity(crate::postings::DEFAULT_BLOCK_SIZE);
-        for (term, idf) in terms_with_idf {
-            tfs.fill(0);
-            match &self.kind {
-                IndexKind::Single(disk) => {
-                    if let Some(sorted) = by_seg.get(&0) {
-                        if let Some(tp) = disk.term_postings(term) {
-                            tp.lookup_tfs_sorted(sorted, &mut tfs, &mut block_buf);
-                        }
-                    }
-                }
-                IndexKind::Segmented(seg) => {
-                    for (&si, sorted) in &by_seg {
-                        if let Some(tp) = seg.term_postings_in(si, term) {
-                            tp.lookup_tfs_sorted(sorted, &mut tfs, &mut block_buf);
-                        }
-                    }
-                }
-            }
-            let idf64 = *idf as f64;
-            for (i, &tf) in tfs.iter().enumerate() {
-                if tf > 0 {
-                    out[i].0 += 1;
-                    out[i].1 += idf64;
-                }
-            }
-        }
-        out
     }
 
     /// The spelling corrector, built from the full vocabulary on first use.
@@ -562,7 +439,7 @@ impl AnyIndex {
     }
 }
 
-/// Exact BM25 top-k as internal doc_ids (used by hybrid reranking).
+/// Exact BM25 top-k as internal doc_ids (for callers that need scores before summaries).
 pub fn search_hits<I: SearchableIndex + ?Sized>(
     index: &I,
     query: &str,

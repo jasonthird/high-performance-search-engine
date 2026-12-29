@@ -87,7 +87,6 @@ impl Segment {
 pub struct SegmentedIndex {
     manifest: Manifest,
     segments: Vec<Segment>,
-    field_avg: [f32; 4],
 }
 
 /// Per-segment adapter that scores under global statistics and hides
@@ -97,7 +96,6 @@ struct SegmentView<'a> {
     segment: &'a Segment,
     num_docs_global: usize,
     avg_doc_len_global: f32,
-    field_avg: [f32; 4],
     /// Global idf per query term (df summed across segments).
     idfs: &'a HashMap<String, f32>,
     remove_stopwords: bool,
@@ -151,12 +149,7 @@ impl SearchableIndex for SegmentView<'_> {
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
         let &idf = self.idfs.get(term)?;
-        let mut postings = self.segment.index
-            .term_postings_with(term, idf, self.avg_doc_len_global)?;
-        if let Some(term) = &mut postings.fields {
-            term.avg = self.field_avg;
-        }
-        Some(postings)
+        self.segment.index.term_postings_with(term, idf, self.avg_doc_len_global)
     }
 }
 
@@ -251,6 +244,52 @@ pub fn is_segmented(dir: &Path) -> bool {
     dir.join(MANIFEST_FILE).exists()
 }
 
+/// Whether the index in `dir`, of either layout, has a posting format this
+/// binary does not read. It must be rebuilt; its embedding cache stays valid.
+pub(crate) fn is_outdated(dir: &Path) -> bool {
+    let mut dirs: Vec<_> = read_manifest(dir)
+        .map(|m| m.segments.iter().map(|s| dir.join(&s.name)).collect())
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        dirs.push(dir.to_path_buf());
+    }
+    dirs.iter().any(|d| {
+        storage::load_index(d).is_err_and(|e| e.is::<storage::OutdatedIndex>())
+    })
+}
+
+/// Replace whatever index `dir` holds with the segments built in `staging`,
+/// a directory on the same file system. The caller holds `dir`'s writer lock.
+///
+/// Segments get names the installed manifest does not use, so until the new
+/// manifest replaces it in one rename the old index is untouched. The next
+/// writer collects whichever segments ended up unreferenced.
+pub(crate) fn install_staged(staging: &Path, dir: &Path) -> anyhow::Result<()> {
+    let mut manifest = read_manifest(staging)?;
+    let mut next = if is_segmented(dir) { read_manifest(dir)?.next_segment } else { 0 };
+    for entry in &mut manifest.segments {
+        let name = format!("seg-{next:06}");
+        next += 1;
+        let dest = dir.join(&name);
+        if dest.exists() {
+            fs::remove_dir_all(&dest)?;
+        }
+        // Tombstones left at this name would hide rows of the new segment.
+        let tombstones = tombstone_path(dir, &name);
+        if tombstones.exists() {
+            fs::remove_file(&tombstones)?;
+        }
+        let staged = tombstone_path(staging, &entry.name);
+        if staged.exists() {
+            fs::rename(staged, tombstones)?;
+        }
+        fs::rename(staging.join(&entry.name), &dest)?;
+        entry.name = name;
+    }
+    manifest.next_segment = next;
+    write_manifest(dir, &manifest)
+}
+
 /// Recompute a segment's live doc count and live length from its tombstone
 /// bitmap, given the segment's open index for per-doc lengths.
 ///
@@ -258,9 +297,7 @@ pub fn is_segmented(dir: &Path) -> bool {
 /// between them leaves the manifest's cached `live_docs`/`live_len` stale.
 /// The bitmaps are the source of truth, so both open paths recount from
 /// them and the counts self-heal.
-fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u32, u64, [u64; 4]) {
-    let fields = index.fields();
-    let mut live = fields.map_or([0; 4], |f| f.totals);
+fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u32, u64) {
     let mut dead = 0u32;
     let mut dead_len = 0u64;
     for (wi, &word) in deleted.iter().enumerate() {
@@ -270,41 +307,28 @@ fn recount_live(entry: &SegmentEntry, index: &DiskIndex, deleted: &[u64]) -> (u3
             let doc = wi as u32 * 64 + bit;
             if doc < entry.num_docs {
                 dead += 1;
-                let length = index.doc_len(doc);
-                dead_len += length as u64;
-                if let Some(f) = fields {
-                    let lengths = crate::bm25f::lengths(f.offsets[doc as usize], length);
-                    for (sum, n) in live.iter_mut().zip(lengths) {
-                        *sum -= n as u64;
-                    }
-                }
+                dead_len += index.doc_len(doc) as u64;
             }
             word &= word - 1;
         }
     }
-    (entry.num_docs - dead, entry.total_len - dead_len, live)
+    (entry.num_docs - dead, entry.total_len - dead_len)
 }
 
 impl SegmentedIndex {
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         let manifest = read_manifest(dir)?;
-        let mut totals = [0u64; 4];
         let segments: Vec<Segment> = manifest
             .segments
             .iter()
             .map(|entry| {
-                let mut index = storage::load_index(&dir.join(&entry.name))?;
+                let index = storage::load_index(&dir.join(&entry.name))?;
                 let deleted = read_tombstones(dir, &entry.name, entry.num_docs)?;
-                index.restore_fields(manifest.title_weight);
                 // Trust the bitmaps, not the manifest's cached counts: a
                 // crash between tombstone and manifest writes leaves the
                 // cache stale, and global BM25 stats come from these.
                 let mut entry = entry.clone();
-                let live;
-                (entry.live_docs, entry.live_len, live) = recount_live(&entry, &index, &deleted);
-                for (total, len) in totals.iter_mut().zip(live) {
-                    *total += len;
-                }
+                (entry.live_docs, entry.live_len) = recount_live(&entry, &index, &deleted);
                 Ok(Segment {
                     entry,
                     index,
@@ -312,9 +336,7 @@ impl SegmentedIndex {
                 })
             })
             .collect::<anyhow::Result<_>>()?;
-        let n = segments.iter().map(|s| s.entry.live_docs as usize).sum();
-        let field_avg = crate::bm25f::averages(totals, n);
-        Ok(Self { manifest, segments, field_avg })
+        Ok(Self { manifest, segments })
     }
 
     pub fn num_segments(&self) -> usize {
@@ -360,7 +382,7 @@ impl SegmentedIndex {
         }
     }
 
-    fn global_stats(&self) -> (usize, f32) {
+    pub(crate) fn global_stats(&self) -> (usize, f32) {
         let live_docs: u64 = self.num_docs_live();
         let live_len: u64 = self.segments.iter().map(|s| s.entry.live_len).sum();
         let avg = if live_docs == 0 {
@@ -415,7 +437,6 @@ impl SegmentedIndex {
                     segment,
                     num_docs_global,
                     avg_doc_len_global,
-                    field_avg: self.field_avg,
                     idfs: &idfs,
                     remove_stopwords,
                     allowed: scope.map(|s| s.segment_bits(si)),
@@ -454,25 +475,13 @@ impl SegmentedIndex {
     }
 
     /// Exact top-k search across all segments under global statistics.
-    /// Raw BM25 top-k as (segment, doc_id, score) triples, for callers
-    /// (hybrid fusion) that need scores joined with other per-document
-    /// signals before summaries are materialized.
+    /// Raw BM25 top-k as (segment, doc_id, score) triples.
     pub fn search_hits_raw(&self, query: &str, k: usize) -> Vec<(usize, u32, f32)> {
         self.search_core(query, k, None).0
     }
 
-    /// As [`Self::search_hits_raw`], also returning the aggregated engine
-    /// statistics of the run (postings visited, blocks skipped, ...).
-    pub fn search_hits_raw_with_stats(
-        &self,
-        query: &str,
-        k: usize,
-    ) -> (Vec<(usize, u32, f32)>, SearchStats) {
-        self.search_core(query, k, None)
-    }
-
-    /// As [`Self::search_hits_raw_with_stats`], restricted to a document
-    /// scope: the exact top-k among in-scope live documents.
+    /// As [`Self::search_hits_raw`] with engine statistics, restricted to a
+    /// document scope: the exact top-k among in-scope live documents.
     pub fn search_hits_raw_scoped(
         &self,
         query: &str,
@@ -521,13 +530,9 @@ impl SegmentedIndex {
         self.segments[segment].index.doc_summary(doc_id)
     }
 
-    /// Postings view for `term` inside a single segment (for fast O(log B)
-    /// per-candidate term-coverage lookups without disk reads).
-    pub fn term_postings_in(&self, segment: usize, term: &str) -> Option<crate::postings::TermPostings<'_>> {
-        self.segments
-            .get(segment)?
-            .index
-            .term_postings_with(term, 1.0, 1.0)
+    /// One segment's index, addressed like every other per-segment call.
+    pub(crate) fn segment_index(&self, segment: usize) -> &DiskIndex {
+        &self.segments[segment].index
     }
 
     pub fn num_docs_in(&self, segment: usize) -> u32 {
@@ -622,6 +627,10 @@ impl SegmentedWriter {
             }
         }
         let manifest = if is_segmented(dir) {
+            // Never append to segments in a format readers will refuse.
+            if is_outdated(dir) {
+                return Err(storage::OutdatedIndex::at(dir).into());
+            }
             let mut manifest = read_manifest(dir)?;
             Self::recover(dir, &mut manifest)?;
             manifest
@@ -663,7 +672,7 @@ impl SegmentedWriter {
                 continue;
             }
             let index = storage::load_index(&dir.join(&entry.name))?;
-            let (live_docs, live_len, _) = recount_live(entry, &index, &deleted);
+            let (live_docs, live_len) = recount_live(entry, &index, &deleted);
             if (live_docs, live_len) != (entry.live_docs, entry.live_len) {
                 (entry.live_docs, entry.live_len) = (live_docs, live_len);
                 healed = true;
@@ -961,6 +970,7 @@ impl SegmentedWriter {
                 }
             }
         }
+        let index_dir = self.dir.clone();
         self.merge_all_prepared(|dir| {
             if let Some(dim) = dim {
                 crate::embeddings::write_f16(dir, dim, &vectors)?;
@@ -968,6 +978,9 @@ impl SegmentedWriter {
                 if had_graph && !vectors.is_empty() {
                     let store = crate::embeddings::EmbeddingStore::open(dir)?;
                     crate::hnsw::HnswIndex::build(&store)?.save(dir)?;
+                }
+                if !vectors.is_empty() {
+                    crate::ivf::build_if_enabled(&index_dir, dir)?;
                 }
             }
             Ok(())
@@ -1143,23 +1156,6 @@ impl SegmentedWriter {
         let num_terms = term_names.len();
         let (dict_groups, dict_bytes) =
             storage::front_code_dict(term_names.iter().map(|t| t.as_str()), num_terms);
-        // The merged dictionary has new slots. Rebuild field occurrences
-        // in the same live document order used for docs.bin.
-        let fields = self.manifest.code_mode.then(|| {
-            let mut fields = crate::bm25f::Fields::new(self.manifest.title_weight);
-            let tokenizer = Tokenizer::with_flags(self.manifest.remove_stopwords, true);
-            for ((index, _), map) in segments.iter().zip(&remap) {
-                for (doc, mapped) in map.iter().enumerate() {
-                    if mapped.is_some() {
-                        let id = doc as u32;
-                        fields.push(&index.doc_summary(id).title, index.doc_len(id), &tokenizer, |t| {
-                            term_names.binary_search_by(|name| name.as_str().cmp(t)).ok().map(|i| i as u32)
-                        });
-                    }
-                }
-            }
-            fields
-        });
         let meta = storage::MetaSections {
             avg_doc_len: if num_docs == 0 {
                 1.0
@@ -1182,7 +1178,7 @@ impl SegmentedWriter {
             block_min_lens,
             block_byte_offsets,
         };
-        storage::write_meta(&meta, fields.as_ref(), (&dict_groups, &dict_bytes), &out_dir)?;
+        storage::write_meta(&meta, (&dict_groups, &dict_bytes), &out_dir)?;
         if let Err(error) = prepare(&out_dir) {
             fs::remove_dir_all(&out_dir).ok();
             return Err(error);

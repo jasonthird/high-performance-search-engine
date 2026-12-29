@@ -236,12 +236,7 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn contribution(&self, doc_len: u32) -> f32 {
-        let tf = self.current_tf();
-        if let Some(fields) = &self.term.fields {
-            fields.score(self.term.idf, self.current_doc, tf, doc_len)
-        } else {
-            crate::bm25::term_contribution(self.term.idf, tf, doc_len, self.term.avg_doc_len)
-        }
+        self.term.contribution(self.current_tf(), doc_len)
     }
 
     /// Move to the next posting (after the current one was scored).

@@ -167,8 +167,17 @@ mod shape_tests {
 }
 
 /// Where compiled models live: `<csearch cache>/coreml`.
-pub fn model_dir() -> PathBuf {
-    crate::codeindex::cache_root().join("coreml")
+///
+/// Each GGUF has its own directory, named after the file: compiled models hold
+/// weights, and must never encode for another model. The original
+/// CodeRankEmbed keeps the top directory it always used.
+pub fn model_dir(gguf: &Path) -> PathBuf {
+    let root = crate::codeindex::cache_root().join("coreml");
+    match gguf.file_stem().and_then(|s| s.to_str()) {
+        Some("CodeRankEmbed-f16") => root,
+        Some(stem) => root.join(stem),
+        None => root.join("unnamed"),
+    }
 }
 
 /// CoreML's device-specialized cache is separate from our compiled models.
@@ -274,8 +283,8 @@ impl CoreMlEncoder {
 
     /// Load the compiled model family, or `None` when the directory holds
     /// no usable models (the ggml backend takes over).
-    pub fn load() -> Option<Self> {
-        let dir = model_dir();
+    pub fn load(gguf: &Path) -> Option<Self> {
+        let dir = model_dir(gguf);
         let entries = std::fs::read_dir(&dir).ok()?;
         let mut docs = Vec::new();
         let mut query = Vec::new();

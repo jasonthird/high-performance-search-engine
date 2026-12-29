@@ -27,14 +27,14 @@ pub mod external;
 pub mod hash;
 pub mod hybrid;
 pub mod hnsw;
-pub mod indexer;
 pub mod ivf;
-pub mod ltr;
-pub mod pq;
+pub mod indexer;
 pub mod maxscore;
 pub mod mcp;
 pub mod migrate;
 pub mod postings;
+// Boosts and demotions only run after vector search.
+#[cfg_attr(not(feature = "semantic"), allow(dead_code))]
 pub mod query;
 #[cfg(feature = "semantic")]
 mod query_cache;
@@ -101,7 +101,7 @@ pub(crate) mod test_util {
 /// The encoder's model file name, for tests and tools that place or
 /// inspect it without the semantic feature compiled in.
 pub fn embedder_model_file() -> &'static str {
-    "CodeRankEmbed-f16.gguf"
+    "hips-embed-v1-f16.gguf"
 }
 
 pub mod verbosity {

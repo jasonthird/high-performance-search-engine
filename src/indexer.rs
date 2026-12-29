@@ -103,8 +103,6 @@ pub struct Index {
     /// term string -> term_id (term_id indexes into `posting_lists`).
     term_dict: HashMap<String, u32>,
     posting_lists: Vec<PostingList>,
-    #[serde(default)]
-    pub(crate) fields: Option<crate::bm25f::Fields>,
     /// Tokenizer setting used at index time; queries must match it.
     remove_stopwords: bool,
     /// Code-oriented analyzer used at index time; queries must match it.
@@ -195,17 +193,12 @@ impl SearchableIndex for Index {
     }
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
-        let slot = self.term_id(term)?;
-        let list = self.posting_list(slot);
+        let list = self.posting_list_for(term)?;
         if list.postings.is_empty() {
             return None;
         }
         Some(TermPostings {
-            fields: self.fields.as_ref().map(|f| crate::bm25f::Term {
-                fields: f.view(),
-                slot,
-                avg: crate::bm25f::averages(f.totals, self.docs.len()),
-            }),
+            impacts: self.code_mode,
             idf: list.idf,
             avg_doc_len: self.avg_doc_len,
             df: list.df(),
@@ -294,8 +287,8 @@ impl Interner {
     }
 }
 
-/// One tokenized document: metadata plus its distinct (term_id, tf) pairs —
-/// 8 bytes per posting instead of a String-keyed map. Optional third field
+/// One tokenized document: metadata plus its distinct (term_id, tf) pairs
+/// ((term_id, BM25F impact) in code mode) — 8 bytes per posting instead of a String-keyed map. Optional third field
 /// is the raw title+body kept only when we will embed in doc_id order.
 type TokenizedDoc = (DocMeta, Vec<(u32, u32)>, Option<String>);
 
@@ -353,30 +346,31 @@ impl IndexBuilder {
         let interner = &self.interner;
         let title_weight = self.title_weight;
         let keep_embed_text = self.keep_embed_text;
+        let code_mode = self.code_mode;
         let mut tokenized: Vec<TokenizedDoc> = chunk
             .par_iter()
             .map(|doc| {
-                // Keep the folded posting even for code indexes. BM25F
-                // recovers body TF from the title occurrences stored below.
-                let mut ids: Vec<(u32, u32)> = Vec::new();
-                let mut doc_len = 0u32;
-                tokenizer.for_each_token(&doc.title, |t| {
-                    ids.push((interner.get_or_insert(t), title_weight));
-                    doc_len += 1;
-                });
-                tokenizer.for_each_token(&doc.body, |t| {
-                    ids.push((interner.get_or_insert(t), 1));
-                    doc_len += 1;
-                });
-                // Distinct (term, tf) pairs via sort + run-length sum.
-                ids.sort_unstable_by_key(|&(id, _)| id);
-                let mut pairs: Vec<(u32, u32)> = Vec::new();
-                for &(id, w) in &ids {
-                    match pairs.last_mut() {
-                        Some((last, tf)) if *last == id => *tf += w,
-                        _ => pairs.push((id, w)),
+                let (pairs, doc_len) = if code_mode {
+                    crate::bm25f::translate(&doc.title, &doc.body, title_weight, tokenizer, |t| {
+                        interner.get_or_insert(t)
+                    })
+                } else {
+                    let mut ids: Vec<(u32, u32)> = Vec::new();
+                    tokenizer.for_each_token(&doc.title, |t| {
+                        ids.push((interner.get_or_insert(t), title_weight));
+                    });
+                    tokenizer.for_each_token(&doc.body, |t| ids.push((interner.get_or_insert(t), 1)));
+                    // Distinct (term, tf) pairs via sort + run-length sum.
+                    ids.sort_unstable_by_key(|&(id, _)| id);
+                    let mut pairs: Vec<(u32, u32)> = Vec::new();
+                    for &(id, w) in &ids {
+                        match pairs.last_mut() {
+                            Some((last, tf)) if *last == id => *tf += w,
+                            _ => pairs.push((id, w)),
+                        }
                     }
-                }
+                    (pairs, ids.len() as u32)
+                };
                 let meta = DocMeta {
                     external_id: doc.id.clone(),
                     title: doc.title.clone(),
@@ -398,7 +392,6 @@ impl IndexBuilder {
             remove_stopwords,
             code_mode,
             keep_embed_text,
-            title_weight,
             block_size,
             reorder,
             ..
@@ -479,16 +472,7 @@ impl IndexBuilder {
             })
             .collect();
 
-        let fields = code_mode.then(|| {
-            let tokenizer = Tokenizer::with_flags(remove_stopwords, true);
-            let mut fields = crate::bm25f::Fields::new(title_weight);
-            for doc in &docs {
-                fields.push(&doc.title, doc.doc_len, &tokenizer, |t| term_dict.get(t).copied());
-            }
-            fields
-        });
         Index {
-            fields,
             docs,
             avg_doc_len,
             term_dict,

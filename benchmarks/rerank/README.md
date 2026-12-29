@@ -1,6 +1,9 @@
 # Second-stage reranker experiment
 
-Today `--mode rerank` scores BM25 candidates by cosine against the stored
+The `rerank` mode measured here has since been removed, along with the two-list
+fusion behind the hybrid pools ([docs/one-vector.md](../../docs/one-vector.md)).
+
+`--mode rerank` scored BM25 candidates by cosine against the stored
 CodeRankEmbed document vectors. That is the same signal `--mode hybrid`
 already retrieves with, so it cannot add information; it was never measured.
 This benchmark measures it, and compares small cross-encoders that read the

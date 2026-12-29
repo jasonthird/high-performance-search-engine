@@ -1,5 +1,10 @@
 # File retrieval and adaptive search depth
 
+> **Historical.** These experiments sized the separate lexical candidate list, which no
+> longer exists: every lexical match is scored.
+> Code search has since moved to [one score over words and meaning](one-vector.md).
+> The scripts and worker below were last present at commit `d150121`.
+
 **Keep the 200-chunk BM25F default for now.** Searching deeper improved
 candidate coverage, but no experiment beat the baseline on top-five hits.
 All 603 labeled searches across 196 tasks reproduced the previous audit's
@@ -114,8 +119,8 @@ Times are in milliseconds. MRR uses the first relevant file through rank 50.
   −3.62 to −0.65. The auxiliary files added 811,329,408 bytes to
   1,507,460,563 bytes of lexical indexes across tasks (+53.8%).
 
-The next experiment should test how to choose the 50 files sent to
-LambdaMART. A useful control would preserve the strongest hybrid hits
+LambdaMART has since been [removed](lambdamart.md). For another reranker, the
+next experiment should test how to choose the 50 files sent to it. A useful control would preserve the strongest hybrid hits
 and allocate a fixed number of slots to a second ranking of the same
 union. Track which newly covered queries reach the top five alongside
 the previously successful queries displaced by that change.

@@ -11,9 +11,8 @@
 //! posting in the block.) Storing coordinates instead of precomputed scores
 //! is what keeps skipping provably exact when corpus statistics change —
 //! the prerequisite for incremental, multi-segment indexes. This mirrors
-//! Lucene's "impacts". For code indexes the folded maximum TF bounds
-//! the field-normalized contribution independently of the field averages.
-//! See the BM25F scorer for the normalization bound.
+//! Lucene's "impacts". Code indexes store a finished BM25F impact in the tf
+//! slot (see [`crate::bm25f`]); its maximum alone is then the bound.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +82,8 @@ impl PostingList {
 /// postings live (in memory or compressed on an mmap'd file). This is what
 /// Block-Max WAND cursors operate on.
 pub struct TermPostings<'a> {
-    pub(crate) fields: Option<crate::bm25f::Term<'a>>,
+    /// The tf slot holds BM25F impacts, which already include length.
+    pub impacts: bool,
     /// BM25 idf under the stats this query is being scored with.
     pub idf: f32,
     /// Average document length under the same stats.
@@ -123,28 +123,46 @@ impl TermPostings<'_> {
     /// Safe upper bound on this term's contribution anywhere in the list,
     /// computed from the term impact pair under the query's stats.
     pub fn list_bound(&self) -> f32 {
-        if self.fields.is_some() {
-            return crate::bm25f::bound(self.idf, self.term_max_tf);
+        self.bound(self.term_max_tf, self.term_min_len)
+    }
+
+    fn bound(&self, max_tf: u32, min_len: u32) -> f32 {
+        if self.impacts {
+            return self.contribution(max_tf, 0).next_up();
         }
-        crate::bm25::term_contribution_upper_bound(
-            self.idf,
-            self.term_max_tf,
-            self.term_min_len,
-            self.avg_doc_len,
-        )
+        crate::bm25::term_contribution_upper_bound(self.idf, max_tf, min_len, self.avg_doc_len)
+    }
+
+    /// This term's share of a document's score, from its stored tf slot.
+    pub fn contribution(&self, tf: u32, doc_len: u32) -> f32 {
+        if self.impacts {
+            crate::bm25f::unit(self.idf) * tf as f32
+        } else {
+            crate::bm25::term_contribution(self.idf, tf, doc_len, self.avg_doc_len)
+        }
+    }
+
+    /// Add this term's coordinate of the query-document inner product to
+    /// every document that has it. `scores` is indexed by doc_id.
+    pub fn accumulate(&self, doc_len: impl Fn(u32) -> u32, scores: &mut [f64], buf: &mut Vec<Posting>) {
+        for b in 0..self.num_blocks() {
+            self.decode_block(b, buf);
+            if self.impacts {
+                let unit = crate::bm25f::unit(self.idf);
+                for p in buf.iter() {
+                    scores[p.doc_id as usize] += f64::from(unit * p.tf as f32);
+                }
+            } else {
+                for p in buf.iter() {
+                    scores[p.doc_id as usize] += f64::from(self.contribution(p.tf, doc_len(p.doc_id)));
+                }
+            }
+        }
     }
 
     /// Safe upper bound on this term's contribution within block `b`.
     pub fn block_bound(&self, b: usize) -> f32 {
-        if self.fields.is_some() {
-            return crate::bm25f::bound(self.idf, self.block_max_tfs[b]);
-        }
-        crate::bm25::term_contribution_upper_bound(
-            self.idf,
-            self.block_max_tfs[b],
-            self.block_min_lens[b],
-            self.avg_doc_len,
-        )
+        self.bound(self.block_max_tfs[b], self.block_min_lens[b])
     }
 
     /// Index of the first posting in block `i` (inclusive).
@@ -193,44 +211,6 @@ impl TermPostings<'_> {
             } => {
                 let offset = block_offsets[block_idx] as usize;
                 crate::compress::block_tf(&bytes[offset..], within)
-            }
-        }
-    }
-
-    /// Look up term frequencies for a slice of `(doc_id, orig_idx)` pairs sorted
-    /// ascending by `doc_id`. Decodes only blocks that contain a target `doc_id`,
-    /// decoding each touched block at most once, and writes `tf` into
-    /// `out_tfs[orig_idx]` (leaving non-matches untouched).
-    pub fn lookup_tfs_sorted(
-        &self,
-        sorted_docs: &[(u32, usize)],
-        out_tfs: &mut [u32],
-        block_buf: &mut Vec<u32>,
-    ) {
-        if sorted_docs.is_empty() || self.block_max_doc_ids.is_empty() {
-            return;
-        }
-        let mut block_idx = 0usize;
-        let num_blocks = self.block_max_doc_ids.len();
-        let mut decoded_block = usize::MAX;
-        for &(doc_id, orig_idx) in sorted_docs {
-            if doc_id > self.block_max_doc_ids[num_blocks - 1] {
-                break;
-            }
-            if doc_id > self.block_max_doc_ids[block_idx] {
-                let rel = self.block_max_doc_ids[block_idx..]
-                    .partition_point(|&m| m < doc_id);
-                block_idx += rel;
-                if block_idx >= num_blocks {
-                    break;
-                }
-            }
-            if decoded_block != block_idx {
-                self.decode_docs(block_idx, block_buf);
-                decoded_block = block_idx;
-            }
-            if let Ok(within) = block_buf.binary_search(&doc_id) {
-                out_tfs[orig_idx] = self.tf_at(block_idx, within);
             }
         }
     }

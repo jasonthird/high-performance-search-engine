@@ -9,6 +9,9 @@ use std::{
 };
 
 pub const SCHEMA: &str = "coderank-static-query-v1";
+/// The model whose document vectors a table is searched against
+/// (`embedder::MODEL_ID`). Word vectors from another model are meaningless here.
+pub const TEACHER: &str = "hips-embed-v1";
 
 #[derive(Serialize, Deserialize)]
 pub struct WordTable {
@@ -44,10 +47,10 @@ impl StaticQueryEncoder {
             "static queries must have {CODERANK_DIM} dimensions"
         );
         anyhow::ensure!(
-            table.source["teacher"] == "nomic-ai/CodeRankEmbed"
+            table.source["teacher"] == TEACHER
                 && table.source["pooling"] == "cls"
                 && table.source["transform"] == "none",
-            "static query table must use untransformed CodeRankEmbed CLS embeddings"
+            "static query table must use untransformed {TEACHER} CLS embeddings; rebuild it"
         );
         anyhow::ensure!(!table.vectors.is_empty(), "empty word table");
         let mut vectors = HashMap::with_capacity(table.vectors.len());
@@ -253,9 +256,17 @@ mod tests {
         WordTable {
             schema: SCHEMA.into(),
             dimensions: CODERANK_DIM,
-            source: serde_json::json!({"teacher":"nomic-ai/CodeRankEmbed","pooling":"cls","transform":"none"}),
+            source: serde_json::json!({"teacher":TEACHER,"pooling":"cls","transform":"none"}),
             vectors: BTreeMap::from([("user".into(), row)]),
         }
+    }
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn teacher_is_the_model_that_encodes_documents() {
+        assert_eq!(TEACHER, crate::embedder::MODEL_ID);
+        let mut old = table();
+        old.source["teacher"] = "nomic-ai/CodeRankEmbed".into();
+        assert!(StaticQueryEncoder::from_table(old).is_err());
     }
     #[test]
     fn growing_cache_persists_misses_and_reuses_them() {
@@ -376,7 +387,7 @@ mod tests {
     fn searches_existing_document_vectors_without_loading_a_model() {
         use crate::{
             indexer::{self, InputDoc},
-            query::{self, PqMode, RankMode, SearchOpts},
+            query::{self, RankMode, SearchOpts},
             reorder::ReorderStrategy,
             searcher::AnyIndex,
             storage,
@@ -405,7 +416,6 @@ mod tests {
         let opts = SearchOpts {
             mode: RankMode::Semantic,
             semantic_candidates: 20,
-            pq: PqMode::Off,
             exact_vectors: true,
             ..SearchOpts::default()
         };

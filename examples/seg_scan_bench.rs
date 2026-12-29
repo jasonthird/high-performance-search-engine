@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use high_performance_search_engine::embeddings::{self, EmbeddingStore};
-use high_performance_search_engine::hybrid::{segmented_semantic_pool, SegmentStores};
+use high_performance_search_engine::hybrid::{search, Lexical, Params};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -44,17 +44,16 @@ fn bench(n: usize, runs: usize) -> anyhow::Result<()> {
     drop(vectors);
     let store = EmbeddingStore::open(dir.path())?;
     let vector_mib = store.size_bytes() as f64 / (1024.0 * 1024.0);
-    let stores = SegmentStores {
-        stores: vec![Some(store)],
-    };
-    let live = |_si: usize, _doc: u32| true;
+    let stores = [Some(store)];
+    let params = Params { alpha: 0.0, pool: 200, ef: 0, exact: true, ivf: false };
+    let scan = || search(&stores, &Lexical::default(), &|_, _| true, None, &query, params).0;
 
     // Warm the page cache.
-    let _ = segmented_semantic_pool(&stores, &live, &query, 200);
+    let _ = scan();
     let mut elapsed = Vec::with_capacity(runs);
     for _ in 0..runs {
         let t = Instant::now();
-        let hits = segmented_semantic_pool(&stores, &live, &query, 200);
+        let hits = scan();
         std::hint::black_box(&hits);
         elapsed.push(t.elapsed().as_secs_f64() * 1000.0);
     }

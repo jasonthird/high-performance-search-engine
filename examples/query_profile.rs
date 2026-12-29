@@ -1,5 +1,5 @@
 //! Profile uncached and cached ranked searches separately on a read-only index.
-//! query_profile INDEX QUERIES [OUTPUT_JSON] [--lambdamart]
+//! query_profile INDEX QUERIES [OUTPUT_JSON]
 #[cfg(not(feature = "semantic"))]
 fn main() {
     eprintln!("requires --features semantic");
@@ -9,18 +9,13 @@ fn main() {
 fn main() -> anyhow::Result<()> {
     use high_performance_search_engine::{
         embedder::Embedder,
-        query::{run_ranked_with, PqMode, RankMode, SearchOpts},
+        query::{run_ranked_with, RankMode, SearchOpts},
         searcher::AnyIndex,
     };
     use std::{path::Path, time::Instant};
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    let mode = if args.last().is_some_and(|arg| arg == "--lambdamart") {
-        args.pop();
-        RankMode::LambdaMart
-    } else {
-        RankMode::Hybrid
-    };
-    anyhow::ensure!(args.len() >= 2, "query_profile INDEX QUERIES [OUTPUT_JSON] [--lambdamart]");
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mode = RankMode::Hybrid;
+    anyhow::ensure!(args.len() >= 2, "query_profile INDEX QUERIES [OUTPUT_JSON]");
     let t = Instant::now();
     let index = AnyIndex::open(Path::new(&args[0]))?;
     let index_load_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -30,7 +25,6 @@ fn main() -> anyhow::Result<()> {
     let queries = std::fs::read_to_string(&args[1])?;
     let opts = SearchOpts {
         mode,
-        pq: PqMode::Off,
         ..SearchOpts::default()
     };
     let t = Instant::now();

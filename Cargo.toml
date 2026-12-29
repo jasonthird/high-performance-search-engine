@@ -65,7 +65,7 @@ treesitter = ["dep:tree-sitter", "dep:tree-sitter-language", "dep:libloading", "
 # GPU-accelerated BP document reordering: zero-copy Metal via objc2
 # (macOS only). Off by default.
 gpu = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
-# Hybrid code search: CodeRankEmbed + IVF/PQ over the same doc_ids as BM25.
+# Hybrid code search: CodeRankEmbed vectors over the same doc_ids as BM25.
 # Off by default so the lexical engine stays dependency-light. The model is
 # fetched as one GGUF from a pinned release (like the grammars).
 semantic = [

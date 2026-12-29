@@ -2,10 +2,10 @@
 //!
 //! Three files inside the index directory, **all memory-mapped**:
 //!
-//! - `meta.bin` (format v4): a small fixed header plus raw little-endian
+//! - `meta.bin` (format v4, or v5 for code indexes, whose postings hold
+//!   BM25F impacts instead of term frequencies): a small fixed header plus raw little-endian
 //!   array sections — document lengths/offsets, per-term statistics,
-//!   flattened block skip-tables, a front-coded term dictionary, and
-//!   optional field lengths and title term slots for code indexes.
+//!   flattened block skip-tables and a front-coded term dictionary.
 //!   Nothing is deserialized at load: sections are cast in place
 //!   (`bytemuck`) and paged in by the OS on first touch, so opening an
 //!   index is O(1) regardless of vocabulary size.
@@ -175,13 +175,17 @@ const S_BLOCK_MIN_LENS: usize = 10; // u32 x num_blocks
 const S_BLOCK_BYTE_OFFSETS: usize = 11; // u32 x num_blocks
 const S_DICT_GROUPS: usize = 12; // u32 x num_groups+1
 const S_DICT_BYTES: usize = 13; // u8  x ...
-// v4 readers follow section offsets, so optional trailing entries are
-// backward compatible. The upper flag word stores the folded title weight.
-const BASE_SECTIONS: usize = 14;
-const S_FIELD_TOTALS: usize = 14;
-const S_FIELD_OFFSETS: usize = 15;
-const S_FIELD_SLOTS: usize = 16;
-const NUM_SECTIONS: usize = 17;
+const NUM_SECTIONS: usize = 14;
+
+/// Plain-text postings hold term frequencies.
+const VERSION_TF: u64 = 4;
+/// Code postings hold BM25F impacts. A separate version, because older
+/// binaries would score the impacts as term frequencies.
+const VERSION_IMPACTS: u64 = 5;
+
+fn version_for(code_mode: bool) -> u64 {
+    if code_mode { VERSION_IMPACTS } else { VERSION_TF }
+}
 
 /// Builder-side metadata, written verbatim as mmap-able sections.
 /// "Slot" is a term's position in the per-term arrays and postings file;
@@ -263,16 +267,15 @@ pub(crate) fn front_code_dict<'a>(
     (group_offsets, bytes)
 }
 
-/// Write meta.bin v4: header + section table + 8-aligned raw sections.
+/// Write meta.bin: header + section table + 8-aligned raw sections.
 /// Returns its size in bytes.
 pub(crate) fn write_meta(
     meta: &MetaSections,
-    fields: Option<&crate::bm25f::Fields>,
     dict: (&[u32], &[u8]),
     dir: &Path,
 ) -> anyhow::Result<u64> {
     let (dict_groups, dict_bytes) = dict;
-    let mut sections: Vec<&[u8]> = vec![
+    let sections: [&[u8]; NUM_SECTIONS] = [
         bytemuck::cast_slice(&meta.doc_lens),
         bytemuck::cast_slice(&meta.doc_offsets),
         bytemuck::cast_slice(&meta.term_dfs),
@@ -289,11 +292,6 @@ pub(crate) fn write_meta(
         dict_bytes,
     ];
 
-    if let Some(f) = fields {
-        sections.push(bytemuck::cast_slice(&f.totals));
-        sections.push(bytemuck::cast_slice(&f.offsets));
-        sections.push(bytemuck::cast_slice(&f.slots));
-    }
     // Header: magic, then u64 fields, then the section table.
     let header_len = 8 + 8 * 6 + sections.len() * 16;
     let mut offset = (header_len as u64).next_multiple_of(8);
@@ -305,7 +303,7 @@ pub(crate) fn write_meta(
 
     let mut w = AtomicFile::with_capacity(1 << 20, &dir.join(META_FILE))?;
     w.write_all(MAGIC)?;
-    w.write_all(&4u64.to_le_bytes())?; // version
+    w.write_all(&version_for(meta.code_mode).to_le_bytes())?;
     w.write_all(&(meta.doc_lens.len() as u64).to_le_bytes())?;
     w.write_all(&(meta.term_dfs.len() as u64).to_le_bytes())?;
     w.write_all(&(meta.block_size as u64).to_le_bytes())?;
@@ -315,9 +313,6 @@ pub(crate) fn write_meta(
     let mut flags = u64::from(meta.remove_stopwords);
     if meta.code_mode {
         flags |= 2;
-    }
-    if let Some(f) = fields {
-        flags |= u64::from(f.weight) << 32;
     }
     w.write_all(&flags.to_le_bytes())?;
     w.write_all(&(meta.avg_doc_len.to_bits() as u64).to_le_bytes())?;
@@ -366,8 +361,6 @@ pub struct DiskIndex {
     code_mode: bool,
     avg_doc_len: f32,
     sections: [(u64, u64); NUM_SECTIONS],
-    field_weight: u32,
-    legacy_fields: Option<crate::bm25f::Fields>,
 }
 
 /// Serialize an in-memory index into `<dir>/{meta,postings,docs}.bin`.
@@ -471,9 +464,32 @@ pub fn save_index(index: &Index, dir: &Path) -> anyhow::Result<u64> {
     let postings_size = postings_file.commit().context("failed to write postings file")?;
     write_ids_file(dir, index.docs().iter().map(|d| id_hash(&d.external_id)))?;
     write_hashes_file(dir, index.docs().iter().map(|d| d.content_hash))?;
-    let meta_size = write_meta(&meta, index.fields.as_ref(), (&dict_groups, &dict_bytes), dir)?;
+    let meta_size = write_meta(&meta, (&dict_groups, &dict_bytes), dir)?;
     Ok(meta_size + postings_size + docs_size)
 }
+
+/// The index on disk predates (or postdates) this binary's posting format.
+#[derive(Debug)]
+pub struct OutdatedIndex(std::path::PathBuf);
+
+impl OutdatedIndex {
+    pub(crate) fn at(dir: &Path) -> Self {
+        Self(dir.to_path_buf())
+    }
+}
+
+impl std::fmt::Display for OutdatedIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the index at {} was written by a different version of this program; \
+             rebuild it (`index-repo`, or `index` for JSONL input)",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for OutdatedIndex {}
 
 /// Open an index. No deserialization happens: the three files are
 /// memory-mapped and only the small header is parsed.
@@ -493,29 +509,28 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
     };
 
     anyhow::ensure!(
-        meta.len() >= 8 + 8 * 6 + BASE_SECTIONS * 16 && &meta[..8] == MAGIC,
-        "not a high-performance-search-engine v4 index"
+        meta.len() >= 8 + 8 * 6 + NUM_SECTIONS * 16 && &meta[..8] == MAGIC,
+        "not a high-performance-search-engine index"
     );
     let u64_at = |pos: usize| -> u64 {
         u64::from_le_bytes(meta[pos..pos + 8].try_into().expect("header read"))
     };
-    anyhow::ensure!(u64_at(8) == 4, "unsupported index version");
     let num_docs = u64_at(16) as usize;
     let num_terms = u64_at(24) as usize;
     let block_size = u64_at(32) as usize;
     let flags = u64_at(40);
     let remove_stopwords = flags & 1 != 0;
     let code_mode = flags & 2 != 0;
+    if u64_at(8) != version_for(code_mode) {
+        return Err(anyhow::Error::new(OutdatedIndex(dir.to_path_buf())));
+    }
     let avg_doc_len = f32::from_bits(u64_at(48) as u32);
     anyhow::ensure!(
         avg_doc_len.is_finite() && avg_doc_len >= 0.0,
         "corrupt index: invalid avg_doc_len ({avg_doc_len})"
     );
     let mut sections = [(0u64, 0u64); NUM_SECTIONS];
-    let field_weight = (flags >> 32) as u32;
-    let count = if field_weight > 0 { NUM_SECTIONS } else { BASE_SECTIONS };
-    anyhow::ensure!(meta.len() >= 56 + count * 16, "truncated section table");
-    for (i, s) in sections[..count].iter_mut().enumerate() {
+    for (i, s) in sections.iter_mut().enumerate() {
         *s = (u64_at(56 + i * 16), u64_at(64 + i * 16));
     }
     // Validate the section table before anything slices into the mmap:
@@ -529,17 +544,7 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
         );
     }
 
-    if field_weight > 0 {
-        anyhow::ensure!(
-            code_mode && sections[S_FIELD_TOTALS].1 == 32
-                && num_docs.checked_mul(16) == Some(sections[S_FIELD_OFFSETS].1 as usize)
-                && sections[S_FIELD_SLOTS].1 % 4 == 0,
-            "invalid BM25F sections"
-        );
-    }
     Ok(DiskIndex {
-        field_weight,
-        legacy_fields: None,
         meta,
         postings,
         docs,
@@ -557,33 +562,6 @@ pub fn load_index(dir: &Path) -> anyhow::Result<DiskIndex> {
 }
 
 impl DiskIndex {
-    pub(crate) fn fields(&self) -> Option<crate::bm25f::View<'_>> {
-        if self.field_weight == 0 {
-            return self.legacy_fields.as_ref().map(|f| f.view());
-        }
-        Some(crate::bm25f::View {
-            weight: self.field_weight,
-            totals: self.u64s(S_FIELD_TOTALS).try_into().unwrap(),
-            offsets: bytemuck::cast_slice(self.section(S_FIELD_OFFSETS)),
-            slots: self.u32s(S_FIELD_SLOTS),
-        })
-    }
-
-    // Legacy code segments still have the weight in their manifest. Rebuild
-    // title occurrences in RAM until compaction writes the extra sections.
-    pub(crate) fn restore_fields(&mut self, weight: u32) {
-        if self.code_mode && self.fields().is_none() {
-            let mut fields = crate::bm25f::Fields::new(weight);
-            let tokenizer = crate::tokenizer::Tokenizer::with_flags(self.remove_stopwords, true);
-            for doc in 0..self.num_docs as u32 {
-                fields.push(&self.doc_summary(doc).title, self.doc_len(doc), &tokenizer, |t| {
-                    self.dict_lookup(t).map(|rank| self.u32s(S_NAME_TO_SLOT)[rank])
-                });
-            }
-            self.legacy_fields = Some(fields);
-        }
-    }
-
     /// Total on-disk size (meta + postings + docs) in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes
@@ -814,11 +792,7 @@ impl DiskIndex {
         let region = region_offsets[slot] as usize..region_offsets[slot + 1] as usize;
         let rows = block_rows[slot] as usize..block_rows[slot + 1] as usize;
         Some(TermPostings {
-            fields: self.fields().map(|fields| crate::bm25f::Term {
-                avg: crate::bm25f::averages(fields.totals, self.num_docs),
-                fields,
-                slot: slot as u32,
-            }),
+            impacts: self.code_mode,
             idf,
             avg_doc_len,
             df,

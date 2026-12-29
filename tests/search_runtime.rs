@@ -125,16 +125,13 @@ fn initialization_fallback_is_visible_and_keeps_the_same_index_and_paths() {
 }
 
 #[test]
-fn explicit_vector_modes_fail_without_results_when_encoder_is_unavailable() {
+fn explicit_semantic_mode_fails_without_results_when_encoder_is_unavailable() {
     let f = Fixture::new();
-    for mode in ["semantic", "rerank", "lambdamart"] {
-        let output = f.search(mode, &f.root, Some(&f.index), true);
-        assert!(!output.status.success());
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("cannot proceed"), "{error}");
-    }
+    let output = f.search("semantic", &f.root, Some(&f.index), true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cannot proceed"), "{error}");
 }
 
 #[test]
@@ -246,7 +243,8 @@ fn cache_override_preserves_repository_and_model_cache_selection() {
         f.search("bm25", &f.root, Some(&f.index), true).stdout
     );
     // Reading this exact fixture proves the model cache was not accidentally relocated.
-    assert!(String::from_utf8_lossy(&output.stderr).contains("CodeRankEmbed-f16.gguf"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(high_performance_search_engine::embedder_model_file()));
 }
 
 /// Real CoreML predictions under the invoking process's sandbox. Explicitly
@@ -378,18 +376,18 @@ impl Fixture {
 
 #[cfg(feature = "semantic")]
 #[test]
-fn mcp_lambdamart_requires_a_working_encoder() {
+fn mcp_semantic_mode_requires_a_working_encoder() {
     let f = Fixture::new();
     let (output, responses) = mcp_calls(f.mcp_command(), &[serde_json::json!({
         "name": "search_code",
-        "arguments": {"query": "permission", "mode": "lambdamart", "verbose": true}
+        "arguments": {"query": "permission", "mode": "semantic", "verbose": true}
     })]);
     assert!(output.status.success());
     let result = &responses[0]["result"];
     assert_eq!(result["isError"], true);
     assert!(result["content"][0]["text"].as_str().unwrap().contains("not a readable GGUF file"));
     let search = &result["structuredContent"]["diagnostics"]["last_search"];
-    assert_eq!(search["requested_mode"], "lambdamart");
+    assert_eq!(search["requested_mode"], "semantic");
     assert_eq!(search["effective_mode"], serde_json::Value::Null);
 }
 
@@ -435,10 +433,20 @@ fn mcp_rejects_an_index_from_a_different_repository() {
     manifest["root"] = serde_json::json!(f.root.join("server"));
     std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     cmd.arg("--lexical");
-    let output = cmd.output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP index root mismatch"));
+    let mut rejected = || {
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("MCP index root mismatch"));
+    };
+    rejected();
+    // An index that needs an upgrade still belongs to its repository.
+    let meta = f.index.join("meta.bin");
+    let mut bytes = std::fs::read(&meta).unwrap();
+    assert_eq!(bytes[8], 5);
+    bytes[8] = 4;
+    std::fs::write(meta, bytes).unwrap();
+    rejected();
 }
 
 #[cfg(all(target_os = "macos", feature = "semantic"))]

@@ -3,8 +3,8 @@
 //! A scope is a per-segment bitmap built from a predicate over file paths
 //! (the MCP `path_glob`). It is applied *inside* the evaluators, the way
 //! tombstones are: Block-Max WAND never scores an out-of-scope document, the
-//! vector pool never returns one, and hybrid fusion normalizes over in-scope
-//! candidates only. A scoped top-k is therefore exact — not a post-filter
+//! vector pool never returns one, and the hybrid score is scaled by in-scope
+//! documents only. A scoped top-k is therefore exact — not a post-filter
 //! over a global cutoff — and a scope that matches nothing is known before
 //! any retrieval runs.
 //!

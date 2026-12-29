@@ -7,8 +7,7 @@ configuration; they are not fresh measurements of every current build.
 
 The current repository-search path combines declaration chunks from loadable
 tree-sitter grammars, incremental immutable segments, exact BM25 retrieval,
-and optional CodeRankEmbed vectors. Single-layout indexes retain IVF/PQ for
-experiments and bulk corpora. The CLI, REPL, and MCP server share ranked
+and optional CodeRankEmbed vectors. The CLI, REPL, and MCP server share ranked
 retrieval; the HTTP API currently exposes lexical search.
 
 ---
@@ -39,9 +38,8 @@ do not accumulate for the entire corpus. `src/external.rs` adds a bounded
 spill-to-disk path: sorted posting shards are merged into compressed output
 when the corpus exceeds the in-memory build budget.
 
-The single-layout hybrid path (§14) reuses this exact posting-list shape a second
-time, with **cluster ids** as the vocabulary: `cluster_id → (doc_id, tf=1)`.
-Both inverted files address the same `doc_id` space.
+Code indexes reuse this exact posting-list shape for the sparse part of the
+hybrid score (§14): the tf slot holds a quantized BM25F impact, 1 to 255.
 
 ## 2. BM25 ranking
 
@@ -263,11 +261,9 @@ The synergy with BMW + compression: a skipped block is never decoded, so its
 bytes are never touched, so its page is never read from disk. Logical
 skipping becomes physical I/O avoidance.
 
-A single-layout embedded index (§14) adds three more mmap sidecars in the same
-directory — `embeddings.bin` (dense rows), `ivf.bin` (cluster posting
-lists, same block codec as `postings.bin`), `pq.bin` (product-quantized
-codes). Lexical scoring does not read vector rows. The default repository
-layout instead stores vectors per segment without IVF/PQ.
+A single-layout embedded index (§14) adds one more mmap sidecar in the same
+directory, `embeddings.bin` (dense rows). Lexical scoring does not read it.
+The default repository layout stores one per segment.
 
 ## 9. GPU document reordering: Metal and the earlier experiments
 
@@ -349,8 +345,7 @@ conclusion stands: lexical index construction is CPU-shaped, and GPU
 investment pays off mainly where dense math lives (embedding/vector
 retrieval, where kernel libraries like CubeK — matmul, reductions,
 quantization, attention on CubeCL — would slot in directly). That path is
-now §14: the ggml engine runs the encoder; retrieval itself stays an
-inverted file plus (optional) product-quantized table lookups on the CPU.
+now §14: the ggml engine runs the encoder; retrieval itself stays on the CPU.
 
 ## 10. Concurrency model
 
@@ -513,13 +508,12 @@ replaces. So the tests pin them against oracles:
   an integration test drives a real on-disk index end-to-end (typo →
   corrected query → right documents; clean and below-threshold queries left
   untouched).
-- Hybrid / IVF / PQ: unit tests pin fusion (weighted + RRF), that
-  encoder-first merge recovers a document BM25 never returned, that
-  spherical k-means separates orthogonal vectors onto different cluster
-  lists, and that `nprobe=1` does not open the orthogonal list. The
-  lexical oracle suite is unchanged. IVF/PQ and HNSW routing are approximate;
-  `--exact-vectors` scores all live stored vectors, while hybrid
-  fusion combines bounded candidate pools and has a different ranking goal.
+- Hybrid: unit tests pin the score as one inner product, compare the parallel
+  scan with an exhaustive sort across segments, deletions and segments without
+  vectors, and check that graph routing keeps the best lexical matches.
+  Translator tests check stored impacts against the BM25F formula and pruned
+  search against the full product. HNSW routing is approximate;
+  `--exact-vectors` scores every live document.
 - Grammar tests: declaration fixtures cover all 41 language variants and
   nested chunks. Loader tests serve local HTTP artifacts to verify checksums,
   invalid-library rejection, concurrent atomic publication, and real parsing
@@ -531,56 +525,47 @@ replaces. So the tests pin them against oracles:
 ## 14. Hybrid retrieval and encoder backends
 
 **Where:** `src/query.rs`, `src/hybrid.rs`, `src/embeddings.rs`,
-`src/embedder.rs`, `src/coreml.rs`, `src/ivf.rs`, `src/pq.rs`
+`src/embedder.rs`, `src/coreml.rs`, `src/bm25f.rs`
 
 The `semantic` feature adds CodeRankEmbed inference. Lexical postings and
 vectors share document identities; there is no external vector service.
-The current retrieval paths differ by index layout:
+A single-layout index (`index --embed`, `index-repo --single`) is searched
+as one segment; the repository default has several.
 
-| Layout | Construction | Vector retrieval |
-|---|---|---|
-| Segmented (repository default) | `index-repo`, watcher, MCP | HNSW candidates on large indexed segments; exact scan otherwise (§17) |
-| Single | `index --embed`, `index-repo --single` | IVF candidate lists when present; full vector scan otherwise |
-
-Single-layout files are `embeddings.bin` (768-dimensional FP16 rows),
-`ivf.bin` (cluster postings), and `pq.bin` (codebooks and codes). Row
+Vectors live in `embeddings.bin` (768-dimensional FP16 rows). Row
 `i` has the same `doc_id` as lexical row `i`. In a segmented index,
 alignment is local to each segment; tombstones filter both lexical and
 semantic results. Each embedded segment also has `keys.bin` so merges
 can recover vectors from the content cache. Large segments also store optional
 `hnsw.bin` routing topology, without duplicating their FP16 vectors.
 
-### Query modes and fusion
+### Query modes and the score
 
 The CLI, REPL, MCP server, and evaluation tools use `src/query.rs`.
 The HTTP handler in `src/api.rs` currently calls lexical search directly.
 
-- `hybrid`: retrieve an encoder candidate pool and BM25 candidates, union
-  by document identity, then fuse. BM25 does not gate semantic retrieval.
-- `semantic`: retrieve by the encoder score alone.
-- `rerank`: score and fuse only the BM25 candidate pool.
+- `hybrid`: one score over words and meaning.
+- `semantic`: the encoder score alone (the same scan with alpha 0).
 - `bm25` / `--lexical`: no query encoder.
 
-The default candidate pool is 200 (at least `top_k`). Query encoding and
-BM25 overlap on separate threads; vector scoring waits for the query
-embedding. A lexical-only candidate still receives a point cosine score,
-so a missed IVF cluster does not exclude a BM25 hit from hybrid fusion.
-
-Weighted fusion is the default, with `alpha = 0.25`:
+A chunk is one vector with a sparse and a dense part. The sparse part has a
+coordinate per term, its BM25F impact, and the inverted index is where it is
+stored. The dense part is the CodeRankEmbed row. A query has the same parts:
+term idfs and its embedding. The score is their inner product:
 
 ```
-score = alpha * normalized_bm25 + (1 - alpha) * cosine
+score = (1 - alpha) * cosine + alpha * bm25f / best_bm25f      alpha = 0.15
 ```
 
-BM25 is min-max normalized over the candidate union, with lexical misses
-remaining zero. Cosine is already in [-1, 1]. Normalized RRF remains available
-via `--fusion rrf` (equal `0.5 / 0.5` weights) and `--fusion weighted-rrf`
-(using `--alpha` for BM25 and `1 - alpha` for semantic), scaled by `(rrf_k + 1)`
-onto `[0, 1]` with default `rrf_k = 60` (Cormack, Clarke & Buettcher, SIGIR 2009)
-so scores align with `[0, 1]` post-processing boosts and demotions.
+`best_bm25f` is the best lexical score among live, in-scope chunks, so the
+two parts are on one scale. Query encoding and the sparse product overlap on
+separate threads, then one scan adds the dense product. The best 400 chunks
+(at least `top_k`) go on to boosts and file diversity. In segments with an
+HNSW graph the scan covers the graph's neighbors plus the best 400 lexical
+matches. [one-vector.md](one-vector.md) has the derivation and measurements.
 
 Historical measurements on 31k code chunks (4,567 natural-language queries,
-800 identifier queries) motivated these defaults:
+800 identifier queries), with an earlier way of combining the two scores:
 
 | Mode | NL Recall@10 | Identifier Recall@10 |
 |---|---:|---:|
@@ -588,8 +573,8 @@ Historical measurements on 31k code chunks (4,567 natural-language queries,
 | Semantic | 0.716 | 0.974 |
 | Hybrid, weighted alpha 0.15 | 0.696 | 0.993 |
 
-These are retrieval-quality measurements, not proofs that one fusion
-setting is optimal for every repository.
+These are retrieval-quality measurements, not proofs that one
+alpha is optimal for every repository.
 
 ### Code tokenizer
 
@@ -620,8 +605,8 @@ length rather than in the packed batch; the last layer computes only the
 per query, vectors within cosine 0.99998 of the fp32 reference.
 
 CoreML/ANE is implemented in `src/coreml.rs`, not merely a prototype.
-On macOS, compiled models under `<csearch cache>/coreml/` are detected
-automatically. The intended family is batch-8 document models at sequence
+On macOS, compiled models under `<csearch cache>/coreml/<GGUF name>/` are
+detected automatically (the original CodeRankEmbed uses `coreml/` itself). The intended family is batch-8 document models at sequence
 64/128/256/512 and a batch-1 query model at sequence 64. Shapes load lazily,
 and documents use the smallest fitting shape. Install the complete document
 family and query model together; a query-only installation cannot encode
@@ -638,7 +623,7 @@ check; indexes produced using a rejected artifact need a separate fresh
 embedding rebuild. `HIPS_ENCODER=ggml` bypasses CoreML.
 
 The model is one GGUF (F16 weights plus the WordPiece vocabulary),
-downloaded on first use from the pinned `models-v1` release into
+downloaded on first use from the pinned `models-v2` release into
 `<csearch cache>/models/` after a SHA-256 check; `HIPS_MODEL_PATH` points
 at a local file and `HIPS_MODEL_OFFLINE=1` forbids downloads. Tokenization
 is hips' own WordPiece (`src/wordpiece.rs`), checked token-for-token
@@ -686,56 +671,13 @@ usable local model family. Accelerator
 benchmarks must have access to macOS accelerator services: a sandboxed run
 here executed CPU kernels and was stopped rather than reported as ANE timing.
 
-### IVF: approximate candidate selection in single-layout indexes
-
-Spherical k-means partitions documents into cluster posting lists using
-the same block codec as lexical postings. Default cluster count is about
-`2 * sqrt(N)`, bounded by corpus size and 256. Centroids are normalized;
-assignment uses cosine. Every document belongs to exactly one cluster.
-
-A query scores centroids, opens the nearest `nprobe` lists, and scores
-their documents. Automatic probing is `max(K / 2, 1)`, replacing the old
-eight-probe cap. In the historical 31k-chunk sweep, half the clusters
-retained about 0.977 Recall@10 relative to probing all clusters; eight
-probes retained 0.677.
-
-Unopened clusters can contain relevant documents, so IVF is approximate.
-No WAND pruning is performed inside cluster lists: their uniform
-`tf = 1` and disjoint membership make direct candidate enumeration the
-current implementation. Segmented repository search does not use IVF.
-
-The underlying references are Sivic & Zisserman, *Video Google*, ICCV
-2003, and Jégou, Douze & Schmid, *Product Quantization for Nearest Neighbor
-Search*, IEEE TPAMI 2011.
-
-### Product quantization: retained, not automatically selected
-
-PQ splits each vector into 16 subspaces and learns up to 256 codewords
-per subspace, yielding a 16-byte code per document. ADC builds query-side
-lookup tables and approximates a dot product by summing 16 entries.
-This implementation quantizes raw vectors, not coarse-centroid residuals.
-
-`PqMode::Auto` currently selects exact FP16 scoring regardless of candidate
-count. The historical 900-candidate cost threshold in `src/pq.rs` remains
-a benchmark helper, not the live selection policy. On a 31k-chunk benchmark,
-adding PQ reduced semantic Recall@10 from 0.677 to 0.143, while full exact
-scoring cost about 16 ms. `PqMode::Force` retains ADC for experiments;
-`--no-pq` explicitly selects exact scoring.
-
-Single-layout rebuilds still retain IVF centroids and PQ codebooks.
-Training is separate from assignment, so unchanged vectors and their
-parameter-tagged codes can be reused. A changed quantizer invalidates
-cached codes. `--retrain` applies to this single-layout path; segmented
-repository indexes have no IVF/PQ quantizers to retrain.
-
 ### Evaluation and exactness
 
 `eval-code` computes MRR, Recall@5/10, and graded nDCG@10.
 `eval-gen` creates doc-comment and identifier query sets from repositories.
 The BM25 oracle establishes rank safety for lexical pruning, not for the
-entire hybrid pipeline. IVF/HNSW candidate selection and forced PQ can change
-semantic top-k. `--exact-vectors` bypasses graph/IVF routing and PQ, but hybrid
-fusion still works over bounded candidate pools.
+entire hybrid pipeline. HNSW candidate selection can change the top-k;
+`--exact-vectors` bypasses it and scores every live, in-scope chunk.
 
 ## 15. Declaration chunks and loadable grammars
 
@@ -815,9 +757,8 @@ watcher rebuild and reopens externally updated indexes. Grammar libraries
 remain loaded even when the encoder is unloaded.
 
 The legacy `--single` path rebuilds an entire index in staging and swaps
-it into place, reusing content vectors and quantizers. It remains useful
-for IVF/PQ experiments, but its indexing work scales with the corpus when
-a file changes. Neither layout provides distributed shards, replication,
+it into place, reusing content vectors. Its indexing work scales with the
+corpus when a file changes. Neither layout provides distributed shards, replication,
 or a continuously mutable in-memory ingestion buffer.
 
 ## 17. Sublinear vector retrieval: implementation and literature
@@ -849,7 +790,7 @@ newest benchmark leader or universally guaranteed sublinear search.
 - Deleted nodes remain traversable, but only live nodes enter the result heap.
   An underfilled search falls back to an exact scan. Missing, stale or invalid
   graphs also fall back to exact scans. `--exact-vectors` explicitly bypasses
-  ANN, including IVF/PQ on single-layout indexes.
+  ANN.
 - Graph topology is loaded into RAM once on first use; vectors remain mmap-backed
   and are not duplicated in the graph. Sparse visited sets avoid clearing an
   N-sized array per query. Graph storage is O(NM), with additional in-memory
@@ -864,8 +805,7 @@ newest benchmark leader or universally guaranteed sublinear search.
 
 Verbose ranked search reports candidate-stage dot products, graph/exact segment
 counts and graph fallbacks. Counters include repeated routing dot products, not
-just unique visited vectors; they exclude subsequent hybrid fusion scoring and
-encoder inference. HNSW has no general worst-case sublinear guarantee here.
+just unique visited vectors; they exclude encoder inference. HNSW has no general worst-case sublinear guarantee here.
 
 ### Reproducible measurements
 
@@ -898,6 +838,49 @@ Tests cover held-out recall, graph round trips, corrupt/stale generations,
 tombstone filtering/fallback, mixed graph/exact segments and exact overrides.
 The exact scanner additionally has a multi-segment exhaustive top-k oracle.
 
+### Lossless IVF, off by default
+
+**Where:** `src/ivf.rs`, `prune` in `src/hybrid.rs`.
+
+A classic inverted file searches only the clusters nearest the query and loses
+matches in the others. This one skips a vector only when it provably cannot
+reach the results, so it returns what `--exact-vectors` returns, scores and ties
+included.
+
+K-means gives each vector x a unit centroid c. Split x and the query q into the
+part along c and the rest. By Cauchy-Schwarz
+
+```
+q·x <= (q·c)(x·c) + |rest of q| |rest of x|
+```
+
+The index stores x·c and |rest of x|, so a bound costs two multiplications
+instead of a 768-dimensional dot product. Adding the document's BM25F share
+bounds its joint score. Documents are scored in order of that bound, in growing
+batches, and those whose bound is below the worst kept result are dropped. A small
+allowance covers floating-point rounding.
+
+- `hips build-ivf --index <dir>` turns it on: it builds `ivf.bin` for segments of
+  8,192 vectors and up and leaves an `ivf.enabled` marker, so later writes, merges
+  and format upgrades keep it current. Delete the marker to stop.
+- `hips search --ivf` uses it, instead of HNSW. Nothing else does. A segment with
+  a missing, stale or damaged file is scanned in full.
+
+**It does not pay off yet.** On 553 real queries against snapshots of open
+source repositories, all results were identical. In the 286 queries against indexes
+of 8,192 chunks and up:
+
+| Chunks | Queries | Vectors skipped | Full scan, median | `--ivf`, median |
+|---|---:|---:|---:|---:|
+| 8,192 to 20,000 | 187 | 1.0% | 1.13 ms | 2.48 ms |
+| 20,000 and up | 99 | 1.4% | 1.20 ms | 2.98 ms |
+
+In 768 dimensions most of a vector lies
+outside the direction of its centroid, so the bound is far above the real score,
+and 400 results are kept, which makes the score to beat low. Computing and
+sorting the bounds then costs more than it saves. Repeat with
+`HIPS_BENCH_IVF=1 scripts/bench_stage1.py run`.
+
 ### Bibliography and next directions
 
 | Method | Relevant contribution and boundary |
@@ -906,11 +889,11 @@ The exact scanner additionally has a multi-segment exhaustive top-k oracle.
 | [Malkov & Yashunin, HNSW](https://arxiv.org/abs/1603.09320) | Hierarchical proximity graphs, greedy descent and beam search. Foundation implemented here; empirical efficiency is distribution- and recall-dependent. |
 | [Subramanya et al., DiskANN, NeurIPS 2019](https://www.microsoft.com/en-us/research/?p=634449) | SSD-oriented graph search for billion-point collections. A potential future storage architecture, not equivalent to merely mmap-ing vectors. |
 | [Singh et al., FreshDiskANN, 2021](https://arxiv.org/abs/2105.09613) | Streaming insert/delete maintenance for large ANN graphs. Relevant if immutable-segment rebuild cost becomes dominant. |
-| [Sun et al., SOAR, 2024](https://arxiv.org/abs/2404.00774) | Redundant assignments with orthogonality-amplified residuals improve partition-based routing; an alternative direction for the existing single-layout IVF path. |
+| [Sun et al., SOAR, 2024](https://arxiv.org/abs/2404.00774) | Redundant assignments with orthogonality-amplified residuals improve partition-based routing; an alternative to graph routing. |
 | [Gao & Long, RaBitQ, 2024](https://arxiv.org/abs/2405.12497) | Randomized vector quantization with theoretical distance-estimation error bounds. Can reduce scoring/storage cost, but quantization alone does not make candidate discovery sublinear. |
 | [Gong, Zeng & Chen, SHG, PVLDB 2025](https://www.vldb.org/pvldb/vol18/p3518-chen.pdf) | Compressed hierarchy and learned shortcuts target graph-routing overhead; a newer research direction to evaluate against this baseline. |
 
-Only HNSW is added by this implementation. DiskANN, FreshDiskANN, SOAR,
+Only HNSW and the lossless IVF above are implemented. DiskANN, FreshDiskANN, SOAR,
 RaBitQ and SHG remain research directions, not shipped capabilities. Compare
 alternatives at matched recall, including p95 latency, build/update time,
 peak RSS and bytes per vector, before replacing the current routing layer.

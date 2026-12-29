@@ -582,47 +582,4 @@ mod tests {
         assert!(!build_if_large(&segment).unwrap());
         assert!(EmbeddingStore::open(&segment).unwrap().hnsw().is_some());
     }
-
-    #[test]
-    fn routed_pool_mixes_graph_exact_and_missing_stores() {
-        use crate::hybrid::{
-            segmented_semantic_pool, segmented_semantic_pool_with_options, SegmentStores,
-        };
-        let graph_dir = tempfile::tempdir().unwrap();
-        let exact_dir = tempfile::tempdir().unwrap();
-        let data = vectors(128);
-        write_f16(graph_dir.path(), 32, &data).unwrap();
-        write_f16(exact_dir.path(), 32, &data[..32]).unwrap();
-        HnswIndex::build(&EmbeddingStore::open(graph_dir.path()).unwrap())
-            .unwrap()
-            .save(graph_dir.path())
-            .unwrap();
-        let stores = SegmentStores {
-            stores: vec![
-                Some(EmbeddingStore::open(graph_dir.path()).unwrap()),
-                None,
-                Some(EmbeddingStore::open(exact_dir.path()).unwrap()),
-            ],
-        };
-        let live = |si, id| si != 0 || id % 5 != 0;
-        let expected = segmented_semantic_pool(&stores, &live, &data[127], 10);
-        let (actual, stats) =
-            segmented_semantic_pool_with_options(&stores, &live, &data[127], 10, 128, false);
-        assert_eq!(stats.graph_segments, 1);
-        assert_eq!(stats.exact_segments, 1);
-        assert_eq!(
-            actual
-                .iter()
-                .map(|h| (h.segment, h.doc_id, h.score))
-                .collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|h| (h.segment, h.doc_id, h.score))
-                .collect::<Vec<_>>()
-        );
-        let (_, exact) =
-            segmented_semantic_pool_with_options(&stores, &live, &data[127], 10, 32, true);
-        assert_eq!(exact.graph_segments, 0);
-        assert_eq!(exact.distance_computations, 134);
-    }
 }

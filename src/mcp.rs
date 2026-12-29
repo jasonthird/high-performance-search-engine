@@ -99,15 +99,15 @@ impl Server {
             indexer.preload_embedder()?;
         }
         // An existing, loadable index is opened now. Anything else (absent,
-        // pre-manifest, or a forced rebuild) is deferred to the first call.
-        let existing = if config.force_rebuild || !crate::daemon::index_exists(&config.index_dir) {
-            None
-        } else {
-            Manifest::load(&config.index_dir).ok()
-        };
-        let (manifest, index) = match existing {
+        // pre-manifest, in an older format, or a forced rebuild) is deferred
+        // to the first call, but never at the expense of another repository.
+        let recorded = if config.force_rebuild { None } else { Manifest::load(&config.index_dir).ok() };
+        if let Some(m) = &recorded {
+            validate_index_root(m, &config.root)?;
+        }
+        let ready = crate::daemon::index_exists(&config.index_dir);
+        let (manifest, index) = match recorded.filter(|_| ready) {
             Some(m) => {
-                validate_index_root(&m, &config.root)?;
                 let idx = AnyIndex::open(&config.index_dir)?;
                 (m, Some(idx))
             }
@@ -277,7 +277,7 @@ impl Server {
     fn on_tools_list(&self) -> Value {
         let hybrid = self.hybrid_enabled();
         let modes: Vec<&str> = if hybrid {
-            vec!["hybrid", "lexical", "semantic", "lambdamart"]
+            vec!["hybrid", "lexical", "semantic"]
         } else {
             vec!["lexical"]
         };
@@ -312,7 +312,7 @@ impl Server {
                         "mode": {
                             "type": "string",
                             "enum": modes,
-                            "description": "Retrieval mode. Defaults to the best available. With embeddings, lambdamart reranks hybrid results using a learned model."
+                            "description": "Retrieval mode. Defaults to the best available."
                         },
                         "path_glob": {
                             "type": "string",
@@ -357,13 +357,7 @@ impl Server {
                                 cached embeddings, so this is far cheaper than a first build.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "retrain": {
-                            "type": "boolean",
-                            "description": "Also retrain the vector quantizer. Slow (seconds); \
-                                            only worth it after the codebase has changed a lot."
-                        }
-                    }
+                    "properties": {}
                 }
             }
         ]})
@@ -457,14 +451,13 @@ impl Server {
             "reindex" => {
                 self.refresh_pending = true;
                 let before = self.manifest.num_docs;
-                let retrain = args.get("retrain").and_then(Value::as_bool).unwrap_or(false);
                 // This rebuild covers all watcher events seen so far; clear
                 // the dirty flag first so the next search doesn't rebuild
                 // again (an edit during the rebuild re-sets it).
                 if let Some(w) = self.watcher.as_ref() {
                     w.take_dirty();
                 }
-                self.rebuild_with(retrain)?;
+                self.rebuild()?;
                 Ok(format!(
                     "Rebuilt in {:.2}s: {} chunks ({:+}), {} encoded, {} reused from cache.",
                     self.manifest.build_secs,
@@ -516,11 +509,7 @@ impl Server {
     }
 
     fn rebuild(&mut self) -> anyhow::Result<()> {
-        self.rebuild_with(false)
-    }
-
-    fn rebuild_with(&mut self, retrain: bool) -> anyhow::Result<()> {
-        self.manifest = self.indexer.build_with(retrain)?;
+        self.manifest = self.indexer.build()?;
         // Reopen after the swap: the old handle still maps the retired files.
         self.index = Some(AnyIndex::open(&self.config.index_dir)?);
         self.manifest_mtime = manifest_mtime(&self.config.index_dir);
@@ -562,10 +551,10 @@ impl Server {
             v.as_str().map(str::to_string).context("`path_glob` must be a string")
         ).transpose()?;
         let mode = args.get("mode").map(|v|
-            v.as_str().context("`mode` must be hybrid, lambdamart, semantic, or lexical")
+            v.as_str().context("`mode` must be hybrid, semantic, or lexical")
         ).transpose()?;
-        anyhow::ensure!(mode.is_none_or(|m| matches!(m, "hybrid" | "lambdamart" | "semantic" | "lexical")),
-            "`mode` must be hybrid, lambdamart, semantic, or lexical");
+        anyhow::ensure!(mode.is_none_or(|m| matches!(m, "hybrid" | "semantic" | "lexical")),
+            "`mode` must be hybrid, semantic, or lexical");
 
         let fresh_started = std::time::Instant::now();
         let repaired_embeddings = self.ensure_fresh(mode != Some("lexical"))?;
@@ -798,8 +787,6 @@ impl Server {
         let mut opts = self.config.search;
         opts.mode = match mode {
             Some("semantic") => crate::query::RankMode::Semantic,
-            Some("lambdamart") => crate::query::RankMode::LambdaMart,
-            Some("rerank") => crate::query::RankMode::Rerank,
             _ => crate::query::RankMode::Hybrid,
         };
         let embedder = self.indexer.embedder()?;

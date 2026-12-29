@@ -118,18 +118,13 @@ impl Manifest {
 
 #[derive(Debug, Clone)]
 pub struct BuildOpts {
-    /// Build embeddings + IVF + PQ so `--mode hybrid` works.
+    /// Build embeddings so `--mode hybrid` works.
     pub embed: bool,
     pub title_weight: u32,
     pub reorder: ReorderStrategy,
-    /// 0 = the IVF default of ~2√N.
-    pub ivf_clusters: usize,
-    /// Retrain the IVF/PQ quantizer even if the installed one still fits.
-    pub retrain: bool,
     /// Segmented layout: edits tombstone stale chunks and append a new
     /// segment instead of rebuilding the whole index, making reindex cost
-    /// O(changed) rather than O(corpus). Semantic scoring is exact
-    /// brute-force per segment (no IVF/PQ).
+    /// O(changed) rather than O(corpus).
     pub segmented: bool,
     /// Print progress to stderr (off for the MCP server, whose stdout is the
     /// protocol channel).
@@ -142,8 +137,6 @@ impl Default for BuildOpts {
             embed: true,
             title_weight: 2,
             reorder: ReorderStrategy::None,
-            ivf_clusters: 0,
-            retrain: false,
             segmented: true,
             quiet: false,
         }
@@ -267,18 +260,6 @@ pub(crate) fn cache_root() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("csearch")
-}
-
-/// Trained IVF centroids and PQ codebooks read back from an existing index.
-#[cfg(feature = "semantic")]
-struct TrainedQuantizer {
-    k: usize,
-    dim: usize,
-    centroids: Vec<f32>,
-    m: usize,
-    sub: usize,
-    ks_used: usize,
-    codebooks: Vec<f32>,
 }
 
 /// Builds (and rebuilds) the index for one source tree.
@@ -519,30 +500,6 @@ impl RepoIndexer {
 
     /// Walk, chunk, index, embed, and atomically install the result.
     pub fn build(&self) -> anyhow::Result<Manifest> {
-        self.build_with(self.opts.retrain)
-    }
-
-    /// A prior writer stopped before publishing the repository inventory.
-    pub fn recovery_pending(&self) -> bool {
-        self.index_dir.join("build.pending").exists()
-    }
-
-    fn invalid_embedding_ids(&self) -> anyhow::Result<Vec<String>> {
-        if !self.opts.embed || !self.index_dir.join("repo.json").exists() {
-            return Ok(Vec::new());
-        }
-        let index = crate::searcher::AnyIndex::open(&self.index_dir)?;
-        if self.recipe_changed() {
-            self.log("embedding recipe changed (model or token cap): re-encoding every chunk".to_string());
-            return Ok(index.live_ids());
-        }
-        Ok(index.invalid_embedding_ids())
-    }
-
-    /// As [`Self::build`], but forcing the IVF/PQ quantizer to be retrained.
-    /// Worth doing after the tree has changed substantially; a normal
-    /// rebuild reuses it.
-    pub fn build_with(&self, retrain: bool) -> anyhow::Result<Manifest> {
         // Outside the index directory so layout changes cannot replace the lock.
         let _build_lock = wait_for_file_lock(&sibling(&self.index_dir, ".rebuild.lock"))?;
         if self.opts.segmented {
@@ -560,7 +517,7 @@ impl RepoIndexer {
         // is exactly what this staged rebuild replaces: treat a failed probe
         // as "repair needed" instead of aborting the one path that fixes it.
         let repair = self.invalid_embedding_ids().map_or(true, |ids| !ids.is_empty());
-        if !retrain && !repair {
+        if !repair {
             if let Ok(existing) = Manifest::load(&self.index_dir) {
                 if existing.tree_fingerprint == tree_fingerprint
                     && existing.tree_fingerprint != 0
@@ -569,8 +526,7 @@ impl RepoIndexer {
                     // A lexical build skips the embedding probe above, so
                     // check here that the installed index still opens.
                     && !crate::segments::is_segmented(&self.index_dir)
-                    && crate::searcher::AnyIndex::open(&self.index_dir)
-                        .is_ok_and(|i| i.as_single().is_some_and(|disk| disk.fields().is_some()))
+                    && crate::searcher::AnyIndex::open(&self.index_dir).is_ok()
                 {
                     self.log(format!(
                         "index up to date ({} chunks, fingerprint unchanged)",
@@ -603,16 +559,12 @@ impl RepoIndexer {
         std::fs::create_dir_all(&staging)
             .with_context(|| format!("cannot create {}", staging.display()))?;
 
-        let (mut index, embed_texts) = self.build_lexical(&docs)?;
+        let (index, embed_texts) = self.build_lexical(&docs)?;
         timer.mark("tokenize");
         storage::save_index(&index, &staging)?;
         timer.mark("save");
-        // `save_index` needs the built index; doc_lens are read back for IVF.
-        let doc_lens: Vec<u32> = index.docs().iter().map(|d| d.doc_len).collect();
-        let _ = &mut index;
-
         let (encoded, cached) = match embed_texts {
-            Some(texts) => self.build_embeddings(&staging, &texts, &doc_lens, retrain || repair)?,
+            Some(texts) => self.build_embeddings(&staging, &texts)?,
             None => (0, 0),
         };
         timer.mark("embed");
@@ -640,14 +592,29 @@ impl RepoIndexer {
         Ok(manifest)
     }
 
+    /// A prior writer stopped before publishing the repository inventory.
+    pub fn recovery_pending(&self) -> bool {
+        self.index_dir.join("build.pending").exists()
+    }
+
+    fn invalid_embedding_ids(&self) -> anyhow::Result<Vec<String>> {
+        if !self.opts.embed || !self.index_dir.join("repo.json").exists() {
+            return Ok(Vec::new());
+        }
+        let index = crate::searcher::AnyIndex::open(&self.index_dir)?;
+        if self.recipe_changed() {
+            self.log("embedding recipe changed (model or token cap): re-encoding every chunk".to_string());
+            return Ok(index.live_ids());
+        }
+        Ok(index.invalid_embedding_ids())
+    }
+
     /// Incremental segmented build: diff the tree against the manifest's
     /// per-file records, tombstone stale chunks, append changed/new chunks
     /// as one segment, and embed only that segment.
     ///
     /// Unlike the single-index path this never touches unchanged segments,
-    /// so cost tracks the edit, not the corpus. Vector search runs exact
-    /// brute-force per segment (no IVF/PQ — see the README measurements;
-    /// exact scoring wins on both recall and simplicity at repo scale).
+    /// so cost tracks the edit, not the corpus.
     fn build_segmented(&self) -> anyhow::Result<Manifest> {
         use std::collections::{HashMap, HashSet};
 
@@ -655,8 +622,10 @@ impl RepoIndexer {
         let mut timer = PhaseTimer::new();
         // Read the inventory and live rows under the same writer lock used
         // for publication; a queued rebuild must not diff an older snapshot.
-        if self.index_dir.join("meta.bin").exists()
-            && !crate::segments::is_segmented(&self.index_dir) {
+        if (self.index_dir.join("meta.bin").exists()
+            && !crate::segments::is_segmented(&self.index_dir))
+            || crate::segments::is_outdated(&self.index_dir)
+        {
             return self.migrate_to_segments();
         }
         let mut writer = self.open_writer_waiting(WRITER_WAIT)?;
@@ -916,6 +885,7 @@ impl RepoIndexer {
         crate::embeddings::write_f16(seg_dir, CODERANK_DIM as u32, &vectors)?;
         write_keys(seg_dir, &keys)?;
         crate::hnsw::build_if_large(seg_dir)?;
+        crate::ivf::build_if_enabled(&self.index_dir, seg_dir)?;
         // NOTE: the cache is *not* pruned here — stale entries are trimmed
         // at merge time, when the set of live keys is enumerated anyway.
         cache.save(&self.index_dir)?;
@@ -931,8 +901,9 @@ impl RepoIndexer {
         anyhow::bail!("this binary was built without CodeRankEmbed")
     }
 
+    /// Replace a single-layout index, or one in an older posting format.
     /// Prepare a complete migration next to the index, then publish its segment
-    /// manifest last. Until that rename, the original single layout is intact.
+    /// manifest last. Until that rename, a single-layout original is intact.
     /// Keep the live directory (and daemon/lock files) at the same inode.
     fn migrate_to_segments(&self) -> anyhow::Result<Manifest> {
         let _writer_lock = wait_for_file_lock(&self.index_dir.join("writer.lock"))?;
@@ -943,22 +914,18 @@ impl RepoIndexer {
         if cache.is_file() {
             std::fs::copy(&cache, staging.path().join(crate::embcache::CACHE_FILE))?;
         }
+        if self.index_dir.join(crate::ivf::ENABLED).exists() {
+            std::fs::write(staging.path().join(crate::ivf::ENABLED), b"")?;
+        }
         let staged = RepoIndexer::new(&self.root, staging.path(), self.opts.clone())?;
         let manifest = staged.build_segmented()?;
-        let index = crate::segments::SegmentedIndex::open(staging.path())?;
+        crate::segments::SegmentedIndex::open(staging.path())?;
         // All source reads, encoding, and sidecar preparation succeeded before
         // any live artifact changes. Old files remain available on publication errors.
         std::fs::write(self.index_dir.join("build.pending"), b"migration publication in progress\n")?;
-        for name in index.segment_names() {
-            let dest = self.index_dir.join(&name);
-            // Only unpublished remnants of an earlier failed migration can
-            // have these names: this directory still has the single layout.
-            if dest.exists() { std::fs::remove_dir_all(&dest)?; }
-            std::fs::rename(staging.path().join(&name), &dest)?;
-        }
         let staged_cache = staging.path().join(crate::embcache::CACHE_FILE);
         if staged_cache.exists() { std::fs::rename(staged_cache, &cache)?; }
-        std::fs::rename(staging.path().join("manifest.bin"), self.index_dir.join("manifest.bin"))?;
+        crate::segments::install_staged(staging.path(), &self.index_dir)?;
         manifest.save(&self.index_dir)?;
         for name in ["meta.bin", "docs.bin", "postings.bin", "ids.bin", "hashes.bin",
             "embeddings.bin", "ivf.bin", "pq.bin", "keys.bin"] {
@@ -1048,6 +1015,7 @@ impl RepoIndexer {
         crate::embeddings::write_f16(seg_dir, CODERANK_DIM as u32, &vectors)?;
         write_keys(seg_dir, keys)?;
         crate::hnsw::build_if_large(seg_dir)?;
+        crate::ivf::build_if_enabled(&self.index_dir, seg_dir)?;
         // The merged segment is the whole corpus: prune the cache to it.
         let live: HashSet<u64> = keys.iter().copied().collect();
         cache.retain_keys(&live);
@@ -1082,198 +1050,24 @@ impl RepoIndexer {
         Ok((index, texts))
     }
 
-    /// Encode only cache misses, then write `embeddings.bin` in doc_id order
-    /// plus the IVF and PQ sidecars. Returns (encoded, served-from-cache).
-    ///
-    /// The sidecars are the reason a naive rebuild is slow: k-means for IVF
-    /// and 16 x 256-centroid k-means for PQ cost ~1 s even on a small repo,
-    /// and neither depends on which chunk changed. So a rebuild **reuses the
-    /// trained quantizer** and only quantizes chunks whose text changed —
-    /// everything else comes back from the cache. Training happens on the
-    /// first build, and again only when the corpus has drifted far enough
-    /// that the old centroids no longer describe it.
+    /// Encode only cache misses, then write `embeddings.bin` in doc_id order.
+    /// Returns (encoded, served-from-cache).
     #[cfg(feature = "semantic")]
-    fn build_embeddings(
-        &self,
-        staging: &Path,
-        texts: &[String],
-        doc_lens: &[u32],
-        retrain: bool,
-    ) -> anyhow::Result<(usize, usize)> {
-        use std::collections::HashSet;
-
-        use crate::embeddings::CODERANK_DIM;
-
+    fn build_embeddings(&self, staging: &Path, texts: &[String]) -> anyhow::Result<(usize, usize)> {
         // The cache lives with the installed index, not the staging dir, so
         // it survives across rebuilds.
         let mut cache = self.load_cache()?;
         let (keys, vectors, encoded, cached) = self.encode_cached(&mut cache, texts, 64, true)?;
-        let n = texts.len();
-
-        let mut timer = PhaseTimer::new();
-        crate::embeddings::write_f16(staging, CODERANK_DIM as u32, &vectors)?;
-        let store = crate::embeddings::EmbeddingStore::open(staging)?;
-        timer.mark("write_vecs");
-
-        match self.reusable_quantizer(n, retrain) {
-            Some(q) => self.quantize_incrementally(staging, doc_lens, &keys, &vectors, &mut cache, q)?,
-            None => self.train_quantizer(staging, &store, doc_lens, &keys, &mut cache)?,
-        }
-
-        timer.mark("quantize");
-
+        crate::embeddings::write_f16(staging, crate::embeddings::CODERANK_DIM as u32, &vectors)?;
         // Trim vectors for chunks that no longer exist, then stage the cache
         // so it is installed together with the index it describes.
-        let live: HashSet<u64> = keys.into_iter().collect();
-        cache.retain_keys(&live);
+        cache.retain_keys(&keys.into_iter().collect());
         cache.save(staging)?;
-        timer.mark("save_cache");
         Ok((encoded, cached))
     }
 
-    /// The trained quantizer from the installed index, if it is still a
-    /// reasonable fit for a corpus of `n` chunks.
-    ///
-    /// Centroids stay usable as the tree is edited — this is the same
-    /// train-once/add-many contract a vector index normally offers. They are
-    /// only discarded when the corpus size has moved far enough that the
-    /// cluster count itself is wrong.
-    #[cfg(feature = "semantic")]
-    fn reusable_quantizer(&self, n: usize, retrain: bool) -> Option<TrainedQuantizer> {
-        if retrain {
-            return None;
-        }
-        let (k, dim, centroids) = crate::ivf::read_centroids(&self.index_dir)?;
-        let (m, sub, ks_used, codebooks) = crate::pq::read_codebooks(&self.index_dir)?;
-        if dim != crate::embeddings::CODERANK_DIM || k == 0 || k > n {
-            return None;
-        }
-        // Retrain once the ideal cluster count has drifted by more than 2x
-        // in either direction: past that, list lengths are badly unbalanced.
-        let ideal = crate::ivf::default_num_clusters(n);
-        if ideal > k.saturating_mul(2) || k > ideal.saturating_mul(2) {
-            return None;
-        }
-        Some(TrainedQuantizer {
-            k,
-            dim,
-            centroids,
-            m,
-            sub,
-            ks_used,
-            codebooks,
-        })
-    }
-
-    /// Reuse trained centroids and codebooks: quantize only the chunks whose
-    /// quantization is not already cached, then rewrite the sidecars.
-    #[cfg(feature = "semantic")]
-    fn quantize_incrementally(
-        &self,
-        staging: &Path,
-        doc_lens: &[u32],
-        keys: &[u64],
-        vectors: &[Vec<f32>],
-        cache: &mut crate::embcache::EmbedCache,
-        q: TrainedQuantizer,
-    ) -> anyhow::Result<()> {
-        use rayon::prelude::*;
-
-        let n = keys.len();
-        cache.set_quantizer(crate::embcache::quantizer_id(&q.centroids, &q.codebooks), q.m);
-
-        let mut assignment = vec![0u32; n];
-        let mut codes = vec![0u8; n * q.m];
-        let mut fresh: Vec<usize> = Vec::new();
-        for i in 0..n {
-            match cache.get_quant(keys[i]) {
-                Some((cluster, cached)) => {
-                    assignment[i] = cluster;
-                    codes[i * q.m..(i + 1) * q.m].copy_from_slice(cached);
-                }
-                None => fresh.push(i),
-            }
-        }
-
-        // Each fresh chunk costs one pass over the centroids plus one over
-        // the codebooks — microseconds, against ~1 s to retrain both.
-        let computed: Vec<(usize, u32, Vec<u8>)> = fresh
-            .par_iter()
-            .map(|&i| {
-                let vector = &vectors[i];
-                let cluster = crate::ivf::assign_one(&q.centroids, q.k, q.dim, vector);
-                let mut code = vec![0u8; q.m];
-                crate::pq::encode_one(&q.codebooks, q.m, q.sub, q.ks_used, vector, &mut code);
-                (i, cluster, code)
-            })
-            .collect();
-        for (i, cluster, code) in computed {
-            assignment[i] = cluster;
-            codes[i * q.m..(i + 1) * q.m].copy_from_slice(&code);
-            cache.set_quant(keys[i], cluster, &code);
-        }
-
-        crate::ivf::write_with_centroids(
-            staging,
-            doc_lens,
-            &q.centroids,
-            &assignment,
-            n,
-            q.dim,
-            q.k,
-        )?;
-        crate::pq::write_with_codebooks(staging, &q.codebooks, &codes, n, q.m, q.sub, q.ks_used)?;
-        self.log(format!(
-            "quantizer reused: {} of {n} chunks needed clustering",
-            fresh.len()
-        ));
-        Ok(())
-    }
-
-    /// Train IVF centroids and PQ codebooks from scratch, then seed the
-    /// cache with the quantization they produced so the next rebuild can
-    /// take the incremental path.
-    #[cfg(feature = "semantic")]
-    fn train_quantizer(
-        &self,
-        staging: &Path,
-        store: &crate::embeddings::EmbeddingStore,
-        doc_lens: &[u32],
-        keys: &[u64],
-        cache: &mut crate::embcache::EmbedCache,
-    ) -> anyhow::Result<()> {
-        let n = keys.len();
-        let k = if self.opts.ivf_clusters == 0 {
-            crate::ivf::default_num_clusters(n)
-        } else {
-            self.opts.ivf_clusters
-        };
-        self.log(format!("training quantizer over {n} chunks ({k} clusters)"));
-        crate::ivf::build_and_write(staging, store, doc_lens, k)?;
-        crate::pq::build_and_write(staging, store, 16)?;
-
-        // Read back what was just written rather than recomputing it.
-        let ivf = crate::ivf::IvfIndex::open(staging)?;
-        let pq = crate::pq::PqIndex::open(staging)?;
-        let (_, _, centroids) =
-            crate::ivf::read_centroids(staging).context("centroids missing after training")?;
-        let (m, _, _, codebooks) =
-            crate::pq::read_codebooks(staging).context("codebooks missing after training")?;
-        cache.set_quantizer(crate::embcache::quantizer_id(&centroids, &codebooks), m);
-        for (doc_id, &key) in keys.iter().enumerate() {
-            cache.set_quant(key, ivf.cluster_of(doc_id as u32), pq.codes_of(doc_id as u32));
-        }
-        Ok(())
-    }
-
     #[cfg(not(feature = "semantic"))]
-    fn build_embeddings(
-        &self,
-        _staging: &Path,
-        _texts: &[String],
-        _doc_lens: &[u32],
-        _retrain: bool,
-    ) -> anyhow::Result<(usize, usize)> {
+    fn build_embeddings(&self, _staging: &Path, _texts: &[String]) -> anyhow::Result<(usize, usize)> {
         anyhow::bail!("this binary was built without CodeRankEmbed")
     }
 
@@ -1490,6 +1284,8 @@ mod merge_recovery_tests {
         indexer.embed_segment(&dir.join(&index.segment_names()[0]), &docs).unwrap();
         let mut manifest = Manifest::load(&dir).unwrap();
         manifest.embedded = true;
+        // Without a recipe the vectors would count as the original model's.
+        manifest.embedding_recipe = Some(indexer.recipe().unwrap().0);
         manifest.save(&dir).unwrap();
         indexer
     }

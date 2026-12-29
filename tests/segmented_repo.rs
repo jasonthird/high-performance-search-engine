@@ -60,6 +60,51 @@ impl Drop for Tree {
 }
 
 #[test]
+fn index_in_an_older_posting_format_is_rebuilt() {
+    let tree = Tree::new("outdated");
+    tree.write("src/alpha.rs", "pub fn parse_header(x: &str) -> usize { x.len() }\n");
+    tree.build();
+    let files = |suffix: &str| {
+        fs::read_dir(&tree.index)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("seg-"))
+            .filter(|p| p.extension().map_or("", |e| e.to_str().unwrap()) == suffix)
+            .collect::<Vec<_>>()
+    };
+    tree.write("src/beta.rs", "pub fn retry_backoff(n: u32) -> u64 { 1 << n }\n");
+    tree.build();
+    fs::remove_file(tree.root.join("src/alpha.rs")).unwrap();
+    tree.write("src/beta.rs", "pub fn parse_footer(n: u32) -> u64 { 1 << n }\n");
+    tree.build();
+    for segment in files("") {
+        let meta = segment.join("meta.bin");
+        let mut bytes = fs::read(&meta).unwrap();
+        // Tombstoned segments are hard links, so a file can come up twice.
+        assert!([4, 5].contains(&bytes[8]));
+        bytes[8..16].copy_from_slice(&4u64.to_le_bytes());
+        fs::write(&meta, bytes).unwrap();
+    }
+    let error = AnyIndex::open(&tree.index).err().unwrap();
+    assert!(format!("{error:#}").contains("index-repo"), "{error:#}");
+
+    // What an upgrade that crashed before publishing leaves behind: the next
+    // segment name taken, with a tombstone. The old index is still in place.
+    let old: Vec<_> = files("");
+    let next = tree.index.join(format!("seg-{:06}", old.len()));
+    fs::create_dir(&next).unwrap();
+    fs::copy(files("del").pop().expect("a tombstone"), next.with_extension("del")).unwrap();
+    fs::write(tree.index.join("build.pending"), b"").unwrap();
+
+    // The tree is unchanged, but the format is not.
+    tree.build();
+    assert!(old.iter().all(|segment| segment.join("meta.bin").exists()), "replaced in place");
+    assert!(next.join("meta.bin").exists());
+    assert_eq!(tree.search("parse footer").len(), 1);
+    assert!(tree.search("parse header").iter().all(|id| id.starts_with("src/beta.rs")));
+}
+
+#[test]
 fn edits_are_incremental_and_search_stays_correct() {
     let tree = Tree::new("cycle");
     tree.write("src/alpha.rs", "pub fn parse_header(x: &str) -> usize { x.len() }\n");

@@ -1,5 +1,10 @@
 # BM25F for code search
 
+> **Historical.** This is why code search has four fields and these weights. Field averages,
+> index format and score fusion described here have changed.
+> Code search has since moved to [one score over words and meaning](one-vector.md).
+> The scripts and worker below were last present at commit `d150121`.
+
 **Code search uses the four-field Split variant.** Splitting path, parent, symbol and body recovered
 three queries the original candidate union missed and lost one. The net gain
 was two queries out of 603. Every new top-five hit from this variant came

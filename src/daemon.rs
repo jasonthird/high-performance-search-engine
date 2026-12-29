@@ -446,9 +446,11 @@ fn live_leases_count(state: &Path) -> usize {
 /// writer creates an empty `manifest.bin` as soon as it opens, long before
 /// the first build publishes anything, so that file alone would report a
 /// cold first build as ready (and searches would come back empty). A single
-/// layout's `meta.bin` only appears once an index is installed.
+/// layout's `meta.bin` only appears once an index is installed. An index in a
+/// format this binary cannot read does not count: it is about to be rebuilt.
 pub fn index_exists(index_dir: &Path) -> bool {
-    index_dir.join("meta.bin").exists() || crate::segments::has_segments(index_dir)
+    (index_dir.join("meta.bin").exists() || crate::segments::has_segments(index_dir))
+        && !crate::segments::is_outdated(index_dir)
 }
 
 /// Release `session`'s lease. The watcher notices within a couple of

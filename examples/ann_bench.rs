@@ -4,7 +4,7 @@
 use high_performance_search_engine::{
     embeddings::{self, EmbeddingStore},
     hnsw::HnswIndex,
-    hybrid::{segmented_semantic_pool, segmented_semantic_pool_with_options, SegmentStores},
+    hybrid::{search, Lexical, Params},
 };
 use std::{collections::HashSet, path::Path, time::Instant};
 
@@ -87,22 +87,23 @@ fn bench(source: Option<&EmbeddingStore>, n: usize, nq: usize, pool: usize) -> a
     let graph_mib = std::fs::metadata(dir.path().join(high_performance_search_engine::hnsw::FILE))?
         .len() as f64
         / 1048576.0;
-    let stores = SegmentStores {
-        stores: vec![Some(store)],
+    let stores = [Some(store)];
+    let run = |q: &[f32], ef, exact| {
+        let params = Params { alpha: 0.0, pool, ef, exact, ivf: false };
+        search(&stores, &Lexical::default(), &|_, _| true, None, q, params)
     };
-    let live = |_, _| true;
     let mut truth = Vec::new();
     let mut exact_ms = Vec::new();
-    segmented_semantic_pool(&stores, &live, &queries[0], pool);
+    run(&queries[0], 0, true);
     for q in &queries {
         let t = Instant::now();
-        let hits = segmented_semantic_pool(&stores, &live, q, pool);
+        let (hits, _) = run(q, 0, true);
         exact_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         truth.push(hits.into_iter().map(|h| h.doc_id).collect::<Vec<_>>());
     }
     exact_ms.sort_by(f64::total_cmp);
     // Exclude graph loading from warm-query timing, as with the exact mmap scan.
-    stores.stores[0]
+    stores[0]
         .as_ref()
         .unwrap()
         .hnsw()
@@ -112,8 +113,7 @@ fn bench(source: Option<&EmbeddingStore>, n: usize, nq: usize, pool: usize) -> a
         let (mut recall10, mut recall_pool, mut work, mut fallback) = (0.0, 0.0, 0, 0);
         for (q, expected) in queries.iter().zip(&truth) {
             let t = Instant::now();
-            let (hits, stats) =
-                segmented_semantic_pool_with_options(&stores, &live, q, pool, ef, false);
+            let (hits, stats) = run(q, ef, false);
             latency.push(t.elapsed().as_secs_f64() * 1000.0);
             let wanted: HashSet<_> = expected.iter().copied().collect();
             let top = pool.min(10);

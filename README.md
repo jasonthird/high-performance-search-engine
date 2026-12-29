@@ -62,7 +62,7 @@ dynamic pruning, batch updates, benchmarking, and a small HTTP API.
 - `--features semantic` for hybrid code search: builds the vendored ggml
   (`vendor/ggml`, a git submodule: clone with `--recurse-submodules` or run
   `git submodule update --init`) with CMake and a C/C++ compiler, and
-  downloads the 274 MB CodeRankEmbed GGUF on first use into
+  downloads the 274 MB embedding model on first use into
   `~/.cache/csearch/models/`. On Linux the Vulkan backend also needs
   `glslc`, the Vulkan headers and loader, and SPIRV-Headers at build time
   (Arch: `cmake shaderc vulkan-headers vulkan-icd-loader spirv-headers`;
@@ -165,9 +165,11 @@ cargo run --release -- repl --index ./index --top-k 10
 - `crates/ggml-sys/`, `vendor/ggml/` - the vendored ggml (a pinned git
   submodule) built as static libraries with Vulkan or Metal, and its
   pre-generated bindings.
-- `src/embeddings.rs`, `src/embcache.rs`, `src/ivf.rs`, `src/pq.rs`,
-  `src/hnsw.rs`, `src/hybrid.rs` - FP16 vector storage and scoring, the
-  content-keyed embedding cache, IVF/PQ, HNSW routing, and score fusion.
+- `src/bm25f.rs` - translates a code chunk into its sparse BM25F vector, whose
+  coordinates are the impacts stored in the inverted index.
+- `src/embeddings.rs`, `src/embcache.rs`, `src/hnsw.rs`, `src/hybrid.rs` -
+  FP16 vector storage and scoring, the content-keyed embedding cache, HNSW
+  routing, and the one score over both vectors.
 - `src/fetch.rs` - verified downloads (SHA-256 sidecar, size cap,
   validation before publication) shared by the grammar loader and the
   model fetch.
@@ -178,9 +180,9 @@ cargo run --release -- repl --index ./index --top-k 10
   plain text), heuristic fallback, PDF pages, notebook cells, and
   incremental segmented rebuilds.
 - `src/scope.rs` - query-time document scopes: the MCP `path_glob` as a
-  per-segment bitmap applied inside the evaluators, so a scoped top-k is
-  exact and fusion normalizes over in-scope candidates only; a
-  file-to-doc-run map built once per opened index keeps resolving a glob
+  per-segment bitmap applied inside the evaluators, so a scoped search
+  never returns an out-of-scope chunk and scales lexical scores by in-scope
+  chunks only; a file-to-doc-run map built once per opened index keeps resolving a glob
   cheaper than an unscoped query.
 - `packaging/arch/` - the Arch Linux `PKGBUILD`; `.cargo/config.toml` -
   the GCC flag the Haskell grammar needs on Linux (see
@@ -199,7 +201,7 @@ cargo run --release -- repl --index ./index --top-k 10
   the CoreML conversion of CodeRankEmbed (`scripts/ane-prototype/`).
 - `examples/` - micro-benchmarks and equivalence checks behind the numbers
   in this README (`embed_dump` for backend comparisons, `embed_bench`,
-  `token_lengths`, `bucket_equiv`, `pq_scoring_bench`, ...).
+  `token_lengths`, `bucket_equiv`, ...).
 - `docs/THEORY.md` - algorithm notes and paper references.
 - `tests/` - Block-Max WAND vs naive-BM25 oracles, persistence and
   reordering, external builds, segmented indexes, the repo lifecycle, the
@@ -222,7 +224,7 @@ cargo run --release -- repl --index ./index --top-k 10
   for queries of 5+ unique terms, where WAND's pivot prefix rarely clears
   the threshold. Both lexical evaluators are exact; a naive BM25 scorer
   exists only in tests as their oracle. Optional hybrid/vector retrieval
-  has separate candidate-selection and fusion semantics.
+  scores documents differently (see [one vector](docs/one-vector.md)).
 - **Serves** concurrent queries over HTTP from a read-only, `Arc`-shared index.
 
 ### "Sublinear" in the practical retrieval sense
@@ -496,42 +498,27 @@ And on a 108k-document corpus (a crawled home directory, 679 MB of text,
 | Index size | 104 MB total (32 MB postings = 1.67 B/posting, 25 MB metadata, 46 MB doc store) |
 | Index load | ~20 ms; search process RSS ~43 MB (postings + docs mmap'd) |
 
-### Hybrid retrieval: BM25 + CodeRankEmbed
+### Hybrid retrieval: BM25 + hips-embed
 
 The lexical engine is unchanged. Behind `--features semantic` the index
-also holds one [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)
-vector per document, and `--mode hybrid` (the default on `search`) is
-**embedding-first**: the encoder's candidates are fused with BM25's.
-`--mode rerank` is BM25-then-cosine, `--mode semantic` is encoder-only,
-`--mode bm25` (or `--lexical`) is the plain engine. On a single-layout
-index built with `index --embed` the encoder probes `ivf.bin` cluster
-posting lists (same inverted-file layout and `doc_id`s as BM25; `--nprobe`
-controls how many clusters to open); on the segmented indexes that
-`index-repo` builds, large segments use HNSW routing and small segments use
-exact scans. Candidate dot products use the existing FP16 vectors; HNSW
-candidate selection is approximate. `--exact-vectors` requests exhaustive
-vector retrieval, while `--ann-ef 256` increases the graph search beam.
+also holds one vector per document from `hips-embed-v1`, our fine-tune of
+[CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)
+([how and why](docs/embedding-model.md)), and `--mode hybrid` (the default on `search`) scores
+every chunk once, over words and meaning together:
 
-For opt-in learned reranking, use a semantic build and an index with embeddings.
-
-```sh
-hips search --root . --mode lambdamart --query "where are stale segments removed" --top-k 10
+```
+score = (1 - alpha) * cosine + alpha * bm25f / best_bm25f      alpha = 0.15
 ```
 
-MCP clients can pass `"mode": "lambdamart"` to `search_code`. Hybrid remains
-the default. The bundled model runs locally in Rust, with no extra download,
-Python runtime or index rebuild. It scores one chunk per file using 36
-features including token coverage, symbol matches and agreement between
-lexical and vector retrieval. For up to 10 distinct tokens after cleanup, the model can reorder
-all candidates. For longer queries, it can only lower the scores of
-unrequested tests, documentation and examples.
-
-Use the default weighted fusion, alpha 0.25, 200 candidates per retrieval
-method and a per-file cap of one. LambdaMART supports up to 50 results.
-The scoring pool stays fixed as `top_k` changes. Duplicate chunks fill
-unused slots in hybrid order. Learned scores are ranking values and should
-only be compared within the reranked portion of the same query.
-See [training and validation](docs/lambdamart.md) for details.
+The BM25F part comes from the inverted index, which stores each chunk's term
+weights ready to multiply; there are no two ranked lists to merge. See
+[one vector](docs/one-vector.md) for the method and measurements.
+`--mode semantic` is encoder-only and `--mode bm25` (or `--lexical`) is the
+plain engine. Large segments use HNSW routing and small segments use exact
+scans. Candidate dot products use the existing FP16 vectors; HNSW
+candidate selection is approximate. `--exact-vectors` requests exhaustive
+vector retrieval, while `--ann-ef 800` widens the graph search beam
+(it is never narrower than the 400 chunks kept).
 
 New or compacted segments build graphs automatically at 8,192 vectors.
 Upgrade an existing segmented index without re-encoding with
@@ -540,13 +527,17 @@ invalid graphs safely fall back to exact scans. See
 [the retrieval theory and bibliography](docs/THEORY.md#17-sublinear-vector-retrieval-implementation-and-literature)
 for measured latency/recall, construction costs and limitations.
 
+`hips build-ivf --index <index-directory>` turns on lossless IVF for an index, and
+`hips search --ivf` uses it. Results equal `--exact-vectors`. It is off by default
+because it is currently slower than the plain scan.
+
 Inference runs in-process, no Python at query time. Two backends:
 
 - **ggml** (`src/ggml.rs`, `src/embedder.rs`): hips' own NomicBert graph
   built directly on the vendored ggml tensor library, no llama.cpp model
   zoo in between. The model is one GGUF (F16 weights plus the WordPiece
   vocabulary, tokenized by `src/wordpiece.rs`), fetched once from the
-  pinned `models-v1` release with a SHA-256 check, like the grammars.
+  pinned `models-v2` release with a SHA-256 check, like the grammars.
   Vulkan on Linux, Metal on macOS, the CPU otherwise or with
   `HPS_EMBED_DEVICE=cpu`; the CPU backend is always the fallback for an op a
   device lacks. Batches are padded per sequence, not packed, so attention
@@ -557,7 +548,8 @@ Inference runs in-process, no Python at query time. Two backends:
   measurements.
 - **CoreML on the Apple Neural Engine** (`src/coreml.rs`): the same weights
   compiled to static-shape models (batch-8 document models at sequence
-  64/128/256/512, a batch-1 query model) under `<cache>/coreml/`, produced
+  64/128/256/512, a batch-1 query model) under
+  `<cache>/coreml/<GGUF name without .gguf>/`, so weights never mix, produced
   by `scripts/ane-prototype/ane_convert.py`. Used automatically when the
   compiled models cover the configured token limit; incomplete families fall
   back to ggml. Document shapes also undergo a once-per-loaded-shape batch-row
@@ -607,11 +599,10 @@ uploading the 274 MB of weights, for 0.24 s wall; the MCP server and the
 watcher keep the model resident and pay it once.
 
 A full hybrid index of this repository (1,859 chunks) takes 2.5 s on the
-GPU; a hybrid query 2.6 ms end to end. The GGUF is produced from the
-published safetensors with llama.cpp's converter
-(`convert_hf_to_gguf.py <snapshot> --outtype f16`) and published as
-`CodeRankEmbed-f16.gguf` plus a `CodeRankEmbed-f16.gguf.sha256` sidecar in
-the `models-v1` release; a new conversion means a new release and a bump of
+GPU; a hybrid query 2.6 ms end to end. The GGUF is written by
+`scripts/embedding/to_gguf.py` and published as
+`hips-embed-v1-f16.gguf` plus a `hips-embed-v1-f16.gguf.sha256` sidecar in
+the `models-v2` release; a new conversion means a new release and a bump of
 `MODEL_RELEASE` in `src/embedder.rs`, never a replaced asset.
 
 #### macOS caches and restricted processes
@@ -671,8 +662,8 @@ one invocation if needed.
 If encoder initialization is still unavailable, default/hybrid search
 prints `using lexical BM25 only` to **stderr** and returns lexical results
 with exit 0. Missing embeddings or a build without the semantic feature also
-produce a visible fallback note, even without `-v`. Explicit `--mode semantic`,
-`--mode lambdamart` and `--mode rerank` fail with exit 1 if semantic execution is unavailable.
+produce a visible fallback note, even without `-v`. Explicit `--mode semantic`
+fails with exit 1 if semantic execution is unavailable.
 A prediction failure after initialization exits 1 without printing results.
 JSONL stdout contains only results; fallback diagnostics go to stderr.
 Buffered C stdout from synchronous CoreML calls is redirected to stderr and
@@ -728,14 +719,14 @@ the complete first index build.
 cargo build --release --features semantic
 
 # 1. one index directory: inverted postings + CodeRankEmbed vectors
-#    (same internal doc_ids; downloads the 274 MB CodeRankEmbed GGUF on first run)
+#    (same internal doc_ids; downloads the 274 MB model on first run)
 ./target/release/hips index \
   --input data/code_eval/corpus.jsonl --out ./index-code --code --embed
 
 # 2. search
 ./target/release/hips search \
   --index ./index-code --query "retry failed HTTP requests" \
-  --mode hybrid --semantic-candidates 200 --fusion weighted --alpha 0.15 --top-k 10
+  --mode hybrid --semantic-candidates 400 --alpha 0.15 --top-k 10
 
 # 3. labeled eval (BM25 vs semantic-only vs hybrid)
 ./target/release/hips eval-code \
@@ -752,9 +743,7 @@ cargo build --release --features semantic
 Queries use the model's required prefix (`Represent this query for
 searching relevant code: `) inside the embedder; documents are encoded
 as raw code. Vectors are stored as memory-mapped FP16, 768-d,
-L2-normalized. Default fusion is min-max weighted BM25+cosine (`--fusion weighted --alpha 0.25`);
-normalized reciprocal rank fusion is optional via `--fusion rrf` (equal weights)
-or `--fusion weighted-rrf --alpha <w>` with `--rrf-k 60`.
+L2-normalized. `--alpha` weighs BM25F against cosine.
 
 Search queries automatically use a persistent vector cache shared across
 repositories and indexes. The encoder checks the exact, complete query text in
@@ -1163,7 +1152,7 @@ that bitmap is applied inside the evaluators the way tombstones are:
 Block-Max WAND and MaxScore never score an out-of-scope document — a hidden
 pivot makes every cursor leap to the next admitted document, so a sparse
 scope means *fewer* postings touched, not more — the vector pool never
-returns one, and hybrid fusion normalizes BM25 over in-scope candidates
+returns one, and the hybrid score scales BM25 by the best in-scope match
 only. The result is the exact top-k among the files the glob selects, and
 a scoped query is cheaper than an unscoped one, as a filter should be.
 Resolving the glob is cheap because the reader handle learns once, on its
@@ -1248,8 +1237,8 @@ rebuilds the merged segment's vectors from the cache by key — no
 re-encoding. An unchanged tree is detected from a fingerprint of the
 walked file list (path, size, mtime), so an up-to-date rebuild costs only
 the walk. This shortcut does not read and compare every file's content. Semantic
-retrieval uses per-segment HNSW where available and exact scans otherwise
-(no segmented IVF/PQ). Compaction rebuilds graphs for large merged segments.
+retrieval uses per-segment HNSW where available and exact scans otherwise.
+Compaction rebuilds graphs for large merged segments.
 Measured:
 
 ```
@@ -1262,15 +1251,15 @@ one-file edit -> reindexed             0.15 s                 0.20 s
 The 0.15 s is dominated by walking the tree (0.11 s); the index work itself
 is milliseconds. `tests/segmented_repo.rs` covers the lifecycle: edits,
 line-shift renames, file deletion, and merge-with-vector-rebuild. An index
-built with the old single layout migrates automatically on the next
-`index-repo` (its content cache is kept, so migration re-encodes nothing
+built with the old single layout, or with an older posting format, migrates
+automatically on the next `index-repo` (its content cache is kept, so migration re-encodes nothing
 unchanged). Writers are serialized by `writer.lock`; a rebuild that finds
 the lock held waits for the other writer instead of failing.
 `CSEARCH_TIMING=1` prints the per-phase breakdown of any rebuild.
 
 **Single layout (`--single`, legacy).** One index directory with a
-positionally keyed `embeddings.bin` plus IVF/PQ, rebuilt as a whole and
-swapped in atomically from a staging directory. Three caches keep even that
+positionally keyed `embeddings.bin`, rebuilt as a whole and
+swapped in atomically from a staging directory. Two things keep even that
 proportional to the edit:
 
 - **Vectors.** `embcache.bin` keys FP16 embeddings by a hash of the chunk
@@ -1279,16 +1268,6 @@ proportional to the edit:
   bucketing measured 73.4 -> 38.6 ms/chunk versus file order; that is not a
   measurement of the new scheduler. `examples/cold_embed_bench.rs` measures
   the current implementation and checks vector equivalence.
-- **Quantization.** The IVF centroids and PQ codebooks are *trained once* and
-  reused: k-means for IVF plus 16 x 256-centroid k-means for PQ costs ~1 s on
-  a small repo and scales with the corpus, yet none of it depends on which
-  chunk changed. A rebuild reads the trained parameters back out of `ivf.bin`
-  and `pq.bin` and only quantizes chunks it has no cached code for — one pass
-  over the centroids and codebooks each, microseconds. Cached codes are
-  tagged with a hash of the parameters that produced them, so retraining
-  invalidates them automatically. Retraining happens on the first build, when
-  the ideal cluster count has drifted more than 2x, or on demand
-  (`--retrain`, or `reindex` with `{"retrain": true}`).
 - **Chunking.** Files are read and split in parallel across cores.
 
 Measured with the former Candle encoder on this repository (812 chunks, 46 files)
@@ -1304,10 +1283,8 @@ steady-state hybrid query                   11 ms              --
 ```
 
 The 55-95 ms is everything: watcher wakeup, re-chunking the tree, encoding
-the one changed chunk on the GPU, re-quantizing it, rewriting the index, and
-running the search. Before the quantizer was made reusable this was ~1.1 s,
-essentially all of it retraining quantizers over unchanged data. What the
-single layout cannot avoid is re-tokenizing every chunk when a file did
+the one changed chunk on the GPU, rewriting the index, and running the search.
+What the single layout cannot avoid is re-tokenizing every chunk when a file did
 change (~1.7 s at crates.io scale), the price of a positionally keyed
 `embeddings.bin` — which is why the segmented layout became the default.
 
@@ -1324,38 +1301,11 @@ semantic               0.716          0.974
 hybrid (default)       0.696          0.993
 ```
 
-Three defaults were set from these measurements: fusion is min-max weighted
-with `alpha 0.15` (RRF at equal weight dragged hybrid to 0.569 on NL);
-`nprobe` defaults to half the IVF clusters (the old cap of 8 probes cost a
-third of semantic recall — see the curve in `IvfIndex::auto_nprobe`); and
-PQ/ADC scoring is no longer used automatically — measured on 31k chunks it
-collapsed IVF-only semantic recall from 0.677 to 0.143, while exact
-vectorized FP16 scoring of every vector costs ~16 ms. `pq.bin` is still
-built: its codebooks drive the incremental-rebuild cache, and `PqMode::Force`
-keeps ADC available for benchmarks.
-
-**Scoring path.** Exact FP16 scoring is the current default, including
-`PqMode::Auto`; automatic selection of PQ is disabled for recall reasons.
-The following historical micro-benchmark explains the cost tradeoff, not the
-current selection policy. ADC pays a fixed lookup-table cost and then little
-per document; exact scoring computes a dot product per candidate. Measured
-with `cargo run --release --example pq_scoring_bench`:
-
-```
-candidates   exact FP16      PQ/ADC
-       100         68 us      181 us
-     1 000        646 us      155 us
-    10 000        6.8 ms      278 us
-   200 000        132 ms      1.9 ms
-```
-
-Both paths are written to vectorize (branch-free f16 decode, four-way
-accumulators); exact FP16 scoring runs at the plain-f32 ceiling. Break-even
-was near 225 candidates in that benchmark. `pq::MIN_CANDIDATES` (900) and
-the IVF candidate-count estimate remain benchmark helpers; they no longer
-switch live queries to ADC. `PqMode::Force` is available to experimental
-callers, and `--no-pq` explicitly requests exact scoring. Segmented repository
-retrieval does not use PQ or IVF.
+These figures predate the current score, which was chosen on labeled code
+searches instead ([one vector](docs/one-vector.md)). Product quantization was
+removed: it cut semantic recall from 0.677 to 0.143 on this corpus, while
+scoring every FP16 vector exactly took about 16 ms. IVF is now lossless and off
+by default ([details](docs/THEORY.md#lossless-ivf-off-by-default)).
 
 Both the MCP server (rebuild on the next call) and the watcher (rebuild
 after 300 ms of quiet) coalesce a burst of edits — a branch switch, a
@@ -1492,8 +1442,8 @@ What this engine deliberately does not do:
 - no distributed or SSD-native graph search; per-segment HNSW topology is
   RAM-resident and approximate, with an explicit exact-vector fallback
 - no highlighting
-- relevance controls include title weighting, candidate pools,
-  hybrid weighted/RRF fusion and opt-in LambdaMART reranking
+- relevance controls include title weighting, candidate pools and
+  one score over BM25F impacts and vectors
 
 ## License
 

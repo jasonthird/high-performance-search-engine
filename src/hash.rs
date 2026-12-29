@@ -1,6 +1,6 @@
 //! FNV-1a 64: the one shared implementation of the hash primitive behind
 //! on-disk keys (external-id hashes, content hashes, embedding-cache keys,
-//! quantizer ids, tree fingerprints, index-dir names).
+//! tree fingerprints, index-dir names).
 //!
 //! These hashes are persisted, so every call site must agree byte-for-byte;
 //! keeping the loop in one place makes drift impossible.

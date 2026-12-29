@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     use anyhow::Context;
     use high_performance_search_engine::codeindex::{BuildOpts, RepoIndexer};
     use high_performance_search_engine::query::{
-        self, PqMode, QueryEncoder, RankMode, SearchOpts,
+        self, QueryEncoder, RankMode, SearchOpts,
     };
     use high_performance_search_engine::searcher::AnyIndex;
 
@@ -65,9 +65,8 @@ fn main() -> anyhow::Result<()> {
     let run_fusion = std::env::args().any(|a| a == "--fusion-bench")
         || std::env::var_os("HIPS_BENCH_FUSION")
             .is_some_and(|v| !v.is_empty() && v != "0");
-    let run_ltr_trace = std::env::args().any(|a| a == "--ltr-trace")
-        || std::env::var_os("HIPS_BENCH_LTR_TRACE")
-            .is_some_and(|v| !v.is_empty() && v != "0");
+    // Lossless pruning against the full scan.
+    let run_ivf = std::env::var_os("HIPS_BENCH_IVF").is_some_and(|v| !v.is_empty() && v != "0");
 
     let mut build_opts = BuildOpts::default();
     build_opts.quiet = true;
@@ -114,6 +113,10 @@ fn main() -> anyhow::Result<()> {
             // leftover back afterwards would overwrite the shared cache).
             let _ = std::fs::remove_file(&local_cache);
             std::fs::rename(&shared_cache, &local_cache)?;
+        }
+
+        if run_ivf {
+            std::fs::write(index_dir.join(high_performance_search_engine::ivf::ENABLED), b"")?;
         }
 
         let t_index = Instant::now();
@@ -205,33 +208,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 if run_fusion {
-                    for name in [
-                        "prod_defaults",
-                        "rrf_k60",
-                        "rrf_k20",
-                        "wrrf_k60_a35",
-                        "wrrf_k20_a35",
-                        "wrrf_k60_a25",
-                        "sat_a25_k10",
-                        "sat_a30_k10",
-                    ] {
-                        map.entry(name.to_owned()).or_insert_with(|| empty.clone());
-                    }
-                }
-                if run_ltr_trace {
-                    let ltr_depth = high_performance_search_engine::ltr::LTR_DEFAULT_POOL_DEPTH;
                     map.entry("prod_defaults".to_owned()).or_insert_with(|| empty.clone());
-                    let empty_trace = |pool_kind: String| {
-                        serde_json::json!({
-                            "version": high_performance_search_engine::ltr::LTR_FEATURE_VERSION,
-                            "pool_kind": pool_kind,
-                            "rows": [],
-                            "overflow": [],
-                            "extract_ms": 0.0,
-                        })
-                    };
-                    map.insert("ltr_prod50".to_owned(), empty_trace(format!("prod_{ltr_depth}")));
-                    map.insert("ltr_union".to_owned(), empty_trace(format!("prod_{ltr_depth}_u_rrf_30")));
                 }
                 results.push(entry);
                 continue;
@@ -278,6 +255,8 @@ fn main() -> anyhow::Result<()> {
                         "graph_segments": v.graph_segments,
                         "exact_segments": v.exact_segments,
                         "graph_fallbacks": v.graph_fallbacks,
+                        "ivf_segments": v.ivf_segments,
+                        "ivf_skipped": v.ivf_skipped,
                     })
                 });
                 Ok(serde_json::json!({
@@ -294,7 +273,6 @@ fn main() -> anyhow::Result<()> {
             let base_opt = |mode: RankMode, exact_vectors: bool| SearchOpts {
                 mode,
                 alpha: 0.15,
-                pq: PqMode::Off,
                 exact_vectors,
                 max_per_file: 0,
                 symbol_boost: 0.0,
@@ -329,9 +307,17 @@ fn main() -> anyhow::Result<()> {
                 "hybrid_exact": hybrid_exact,
             });
 
-            if run_ablations || run_s15 || run_fusion || run_ltr_trace {
+            if run_ivf {
+                let map = entry.as_object_mut().unwrap();
+                let scan = SearchOpts { exact_vectors: true, ..SearchOpts::default() };
+                let ivf = SearchOpts { ivf: true, ..SearchOpts::default() };
+                map.insert("scan_hybrid".to_owned(), run_opts(scan)?);
+                map.insert("ivf_hybrid".to_owned(), run_opts(ivf)?);
+            }
+
+            if run_ablations || run_s15 || run_fusion {
                 let b = base_opt(RankMode::Hybrid, false);
-                let prod = SearchOpts { pq: PqMode::Off, ..SearchOpts::default() };
+                let prod = SearchOpts::default();
                 let map = entry.as_object_mut().unwrap();
                 if run_ablations {
                     let ablations: &[(&str, SearchOpts)] = &[
@@ -391,58 +377,15 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                if run_fusion {
-                    let fvars: &[(&str, SearchOpts)] = &[
-                        ("prod_defaults", prod),
-                        ("rrf_k60", SearchOpts { fusion: query::FusionArg::Rrf, rrf_k: 60.0, ..prod }),
-                        ("rrf_k20", SearchOpts { fusion: query::FusionArg::Rrf, rrf_k: 20.0, ..prod }),
-                        ("wrrf_k60_a35", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 60.0, alpha: 0.35, ..prod }),
-                        ("wrrf_k20_a35", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 20.0, alpha: 0.35, ..prod }),
-                        ("wrrf_k60_a25", SearchOpts { fusion: query::FusionArg::WeightedRrf, rrf_k: 60.0, alpha: 0.25, ..prod }),
-                        ("sat_a25_k10", SearchOpts { fusion: query::FusionArg::Saturated, alpha: 0.25, bm25_k: 10.0, ..prod }),
-                        ("sat_a30_k10", SearchOpts { fusion: query::FusionArg::Saturated, alpha: 0.30, bm25_k: 10.0, ..prod }),
-                    ];
-                    for &(name, opts) in fvars {
-                        if !map.contains_key(name) {
-                            map.insert(name.to_owned(), run_opts(opts)?);
-                        }
-                    }
-                }
-                if run_ltr_trace {
-                    if !map.contains_key("prod_defaults") {
-                        map.insert("prod_defaults".to_owned(), run_opts(prod)?);
-                    }
-                    let active_vec = qvec_clean.as_deref().unwrap_or(&qvec);
-                    let ltr_depth = high_performance_search_engine::ltr::LTR_DEFAULT_POOL_DEPTH;
-                    let tr_prod = query::run_ltr_trace_scoped(
-                        &index,
-                        &Fixed(active_vec),
-                        qtext,
-                        q_depth,
-                        ltr_depth,
-                        0,
-                        &prod,
-                        scope.as_deref(),
-                    )?;
-                    let tr_union = query::run_ltr_trace_scoped(
-                        &index,
-                        &Fixed(active_vec),
-                        qtext,
-                        q_depth,
-                        ltr_depth,
-                        30,
-                        &prod,
-                        scope.as_deref(),
-                    )?;
-                    map.insert("ltr_prod50".to_owned(), serde_json::to_value(&tr_prod)?);
-                    map.insert("ltr_union".to_owned(), serde_json::to_value(&tr_union)?);
+                if run_fusion && !map.contains_key("prod_defaults") {
+                    map.insert("prod_defaults".to_owned(), run_opts(prod)?);
                 }
             }
 
             results.push(entry);
         }
 
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "task": task,
             "num_docs": manifest.num_docs,
             "num_files": manifest.num_files,
@@ -454,21 +397,6 @@ fn main() -> anyhow::Result<()> {
             "chunker": manifest.chunker,
             "results": results,
         });
-        if run_ltr_trace {
-            let obj = payload.as_object_mut().unwrap();
-            obj.insert(
-                "ltr_version".to_owned(),
-                serde_json::json!(high_performance_search_engine::ltr::LTR_FEATURE_VERSION),
-            );
-            obj.insert(
-                "ltr_feature_names".to_owned(),
-                serde_json::json!(high_performance_search_engine::ltr::FEATURE_NAMES.as_slice()),
-            );
-            obj.insert(
-                "ltr_monotone_constraints".to_owned(),
-                serde_json::json!(high_performance_search_engine::ltr::MONOTONE_CONSTRAINTS.as_slice()),
-            );
-        }
         writeln!(stdout, "{payload}")?;
         stdout.flush()?;
     }

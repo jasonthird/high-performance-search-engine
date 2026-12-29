@@ -20,14 +20,17 @@ use crate::embeddings::CODERANK_DIM;
 use crate::ggml::{Engine, EngineOptions};
 use crate::wordpiece::WordPiece;
 
-pub const MODEL_ID: &str = "nomic-ai/CodeRankEmbed";
+/// CodeRankEmbed fine-tuned on pull requests (docs/embedding-model.md).
+pub const MODEL_ID: &str = "hips-embed-v1";
 pub const QUERY_PREFIX: &str = "Represent this query for searching relevant code: ";
-/// The GGUF asset: the F16 conversion of the published safetensors
-/// (`convert_hf_to_gguf.py --outtype f16`), vocabulary included.
-pub const MODEL_FILE: &str = "CodeRankEmbed-f16.gguf";
+/// The GGUF asset: F16 weights, vocabulary included.
+pub const MODEL_FILE: &str = "hips-embed-v1-f16.gguf";
+/// The model used before: the only one that can have made the vectors of a
+/// cache or index that does not name its recipe.
+const LEGACY_MODEL_FILE: &str = "CodeRankEmbed-f16.gguf";
 /// Immutable release holding [`MODEL_FILE`] and its `.sha256`; bump with
 /// the file, never replace an asset in place.
-const MODEL_RELEASE: &str = "models-v1";
+const MODEL_RELEASE: &str = "models-v2";
 const MODEL_RELEASE_URL: &str = "https://github.com/jasonthird/high-performance-search-engine/releases/download";
 const MODEL_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Plenty for code chunks and much cheaper than the 2048 trained limit;
@@ -137,7 +140,7 @@ pub fn model_path() -> anyhow::Result<PathBuf> {
     }
     let url = std::env::var("HIPS_MODEL_URL")
         .unwrap_or_else(|_| format!("{MODEL_RELEASE_URL}/{MODEL_RELEASE}/{MODEL_FILE}"));
-    eprintln!("downloading CodeRankEmbed ({MODEL_FILE}, ~274 MB, once) into {}...", path.display());
+    eprintln!("downloading the embedding model ({MODEL_FILE}, ~274 MB, once) into {}...", path.display());
     crate::fetch::download_verified(&url, &path, MODEL_MAX_BYTES, crate::ggml::looks_like_gguf)
         .with_context(|| format!("download CodeRankEmbed from {url}"))?;
     Ok(path)
@@ -181,22 +184,20 @@ fn model_identity(path: &Path) -> anyhow::Result<String> {
 }
 
 fn recipe_hash(model: &str, max_seq: usize) -> u64 {
-    crate::hash::fnv1a(format!("{MODEL_ID}|{model}|{max_seq}|{DOC_INPUT_VERSION}").as_bytes())
+    // The name is a fixed prefix; `model` is what tells two models apart.
+    crate::hash::fnv1a(format!("nomic-ai/CodeRankEmbed|{model}|{max_seq}|{DOC_INPUT_VERSION}").as_bytes())
 }
 
 /// The document *embedding recipe*: what decides a chunk's vector besides
 /// its text (model, token cap, input format). Returned with whether it is
-/// the default recipe, the only one older recipe-less caches and indexes
+/// the original recipe, the only one older recipe-less caches and indexes
 /// can have been built with.
 pub fn embedding_recipe() -> anyhow::Result<(u64, bool)> {
     let model = model_identity(&model_path()?)?;
     let max_seq = doc_max_seq();
-    let release = crate::codeindex::cache_root().join("models").join(MODEL_FILE);
-    let default_model = match std::env::var_os("HIPS_MODEL_PATH").filter(|p| !p.is_empty()) {
-        None => true,
-        Some(_) => release.is_file() && model_identity(&release).is_ok_and(|r| r == model),
-    };
-    Ok((recipe_hash(&model, max_seq), default_model && max_seq == MAX_SEQ))
+    let legacy = crate::codeindex::cache_root().join("models").join(LEGACY_MODEL_FILE);
+    let is_legacy = legacy.is_file() && model_identity(&legacy).is_ok_and(|r| r == model);
+    Ok((recipe_hash(&model, max_seq), is_legacy && max_seq == MAX_SEQ))
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -237,7 +238,7 @@ impl Embedder {
         let coreml = if !allow_coreml || std::env::var("HIPS_ENCODER").as_deref() == Ok("ggml") {
             None
         } else {
-            crate::coreml::CoreMlEncoder::load().filter(|cm| match kind {
+            crate::coreml::CoreMlEncoder::load(path).filter(|cm| match kind {
                 EmbedUse::Index => cm.supports_documents(max_seq),
                 EmbedUse::Query => cm.supports_queries(max_seq),
             })

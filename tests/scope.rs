@@ -238,7 +238,7 @@ mod hybrid {
     use super::*;
     use high_performance_search_engine::embeddings::{l2_normalize, write_f16};
     use high_performance_search_engine::query::{
-        self, PqMode, QueryEncoder, RankMode, SearchOpts,
+        self, QueryEncoder, RankMode, SearchOpts,
     };
 
     /// A query encoder that returns one fixed vector: the test controls
@@ -262,7 +262,6 @@ mod hybrid {
             mode,
             semantic_candidates: 20,
             alpha: 0.15,
-            pq: PqMode::Off,
             exact_vectors: true,
             max_per_file: 0,
             symbol_boost: 0.0,
@@ -315,7 +314,7 @@ mod hybrid {
         let c = &scoped.results[0];
         assert!((c.score - 0.85 * 0.6).abs() < 1e-2, "score {}", c.score);
 
-        for mode in [RankMode::Semantic, RankMode::Rerank] {
+        for mode in [RankMode::Semantic] {
             let run = query::run_ranked_scoped(&index, &encoder, "needle", 3, &opts(mode), Some(&scope)).unwrap();
             assert!(!run.results.is_empty(), "{mode:?}");
             assert!(run.results.iter().all(|r| r.id.starts_with("src/")), "{mode:?}: {:?}",
@@ -339,7 +338,7 @@ mod hybrid {
         let any = AnyIndex::open(&dir).unwrap();
         let encoder = Fixed(unit([1.0, 0.0, 0.0, 0.0]));
         let scope = any.scope(&in_src);
-        for mode in [RankMode::Hybrid, RankMode::Semantic, RankMode::Rerank] {
+        for mode in [RankMode::Hybrid, RankMode::Semantic] {
             let run = query::run_ranked_scoped(&any, &encoder, "needle", 3, &opts(mode), Some(&scope)).unwrap();
             assert!(!run.results.is_empty(), "{mode:?}");
             assert!(run.results.iter().all(|r| r.id.starts_with("src/")), "{mode:?}");

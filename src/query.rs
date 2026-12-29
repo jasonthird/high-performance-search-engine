@@ -9,8 +9,6 @@
 #[cfg(feature = "semantic")]
 use std::time::Instant;
 
-#[cfg(feature = "semantic")]
-use anyhow::Context;
 use clap::ValueEnum;
 
 use crate::searcher;
@@ -52,42 +50,11 @@ impl QueryEncoder for crate::static_query::StaticQueryEncoder {
     }
 }
 
-// Fusion defaults (weighted, alpha 0.15) come from two eval sets over 31k
-// real code chunks (examples in `eval-gen`): R@10 on natural-language
-// doc-comment queries / on identifier queries —
-//   bm25 .255/.976   semantic .716/.974   rrf hybrid .569/.975
-//   weighted alpha=.15 hybrid: .696/.993 — best on identifiers, within 3%
-// of pure semantic on NL, and keeps a lexical anchor for text the encoder
-// cannot see (string literals, config files, tails of >512-token chunks).
-
-/// Whether ADC scoring is used. `Auto` currently uses exact FP16 scoring;
-/// forced PQ is retained for experiments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqMode {
-    Auto,
-    Off,
-    /// Use ADC regardless of candidate count (benchmarking).
-    Force,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum FusionArg {
-    Weighted,
-    Saturated,
-    Rrf,
-    WeightedRrf,
-}
-
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum RankMode {
     Bm25,
-    /// Encoder retrieves over all vectors; BM25 is a helper on the same doc_ids.
+    /// One score over words and meaning (see [`crate::hybrid`]).
     Hybrid,
-    /// Hybrid candidates reranked by the bundled LambdaMART model (top 50).
-    #[value(name = "lambdamart")]
-    LambdaMart,
-    /// Old retrieve-then-rerank: cosine only on BM25 candidates.
-    Rerank,
     Semantic,
 }
 
@@ -95,22 +62,21 @@ pub enum RankMode {
 #[allow(dead_code)]
 pub struct SearchOpts {
     pub mode: RankMode,
+    /// How many of the best-scoring chunks enter boosts and file diversity.
     pub semantic_candidates: usize,
-    pub fusion: FusionArg,
+    /// Weight of the lexical block in the joint score.
     pub alpha: f32,
-    pub bm25_k: f32,
-    pub rrf_k: f32,
-    pub nprobe: usize,
-    pub pq: PqMode,
     pub ann_ef: usize,
     pub exact_vectors: bool,
+    /// Lossless pruning instead of graph routing (needs `build-ivf`).
+    pub ivf: bool,
     /// Strip conversational/agent filler words on the BM25 query leg only
     /// (zero reindex; CodeRankEmbed still sees the full query).
     pub filter_bm25_fillers: bool,
     /// Max chunks kept per unique file in pass 1 before backfilling to `top_k`
     /// (`0` = unlimited / disabled).
     pub max_per_file: usize,
-    /// Zero-cost exact AST symbol / file-stem boost applied on fused candidates
+    /// Zero-cost exact AST symbol / file-stem boost applied on candidates
     /// (`0.0` = disabled).
     pub symbol_boost: f32,
     /// Zero-cost multi-token path-segment overlap boost applied on fused
@@ -131,46 +97,6 @@ pub struct SearchOpts {
     /// `max_per_file == 1`, adds `second_chunk_boost * second_best_score` to
     /// the winning chunk of files with >= 2 high-scoring chunks in the pool.
     pub second_chunk_boost: f32,
-}
-
-/// Pick exact FP16 scoring unless PQ is explicitly forced for experiments.
-/// The exhaustive-vector override also disables forced PQ.
-#[cfg(feature = "semantic")]
-fn choose_pq<'a>(
-    index: &'a searcher::AnyIndex,
-    opts: &SearchOpts,
-    top_k: usize,
-) -> Option<&'a crate::pq::PqIndex> {
-    if opts.exact_vectors {
-        return None;
-    }
-    let pq = index.pq()?;
-    match opts.pq {
-        PqMode::Off => None,
-        PqMode::Force => Some(pq),
-        // Measured on 31k chunks of real code (examples/pq_tradeoff.rs):
-        // IVF-only semantic recall@10 was 0.677, IVF+PQ collapsed it to
-        // 0.143 — this PQ quantizes raw vectors (not residuals), and the
-        // reconstruction error swamps the score differences that matter.
-        // Meanwhile exact scoring of all 31k vectors costs ~16 ms with the
-        // vectorized f16 path. So ADC is never chosen automatically; it
-        // remains available via Force for benchmarks and future
-        // residual-quantization work.
-        PqMode::Auto => {
-            let _ = top_k;
-            None
-        }
-    }
-}
-
-#[cfg(feature = "semantic")]
-fn fusion_from(opts: &SearchOpts) -> crate::hybrid::Fusion {
-    match opts.fusion {
-        FusionArg::Weighted => crate::hybrid::Fusion::weighted(opts.alpha),
-        FusionArg::Saturated => crate::hybrid::Fusion::saturated(opts.alpha, opts.bm25_k),
-        FusionArg::Rrf => crate::hybrid::Fusion::rrf(opts.rrf_k),
-        FusionArg::WeightedRrf => crate::hybrid::Fusion::weighted_rrf(opts.rrf_k, opts.alpha),
-    }
 }
 
 /// Conversational/agent filler words that pollute BM25 queries without carrying
@@ -1381,9 +1307,7 @@ fn compute_capped_kth_score(
     Some(scores[nth])
 }
 
-/// Shared Stage-1.5 post-processing context used identically by both
-/// `materialize_and_postprocess` and `crate::ltr::extract_ltr_trace` so scores
-/// match bit-for-bit (`to_bits()`).
+/// Boosts and demotions that apply to one query's candidates.
 pub(crate) struct Stage15Context<'a> {
     pub(crate) sym_terms: Vec<&'a str>,
     pub(crate) path_terms: Vec<&'a str>,
@@ -1396,15 +1320,6 @@ pub(crate) struct Stage15Context<'a> {
     pub(crate) do_second: bool,
     pub(crate) symbol_boost: f32,
     pub(crate) path_boost: f32,
-    pub(crate) second_chunk_boost: f32,
-}
-
-pub(crate) struct Stage15Delta {
-    pub(crate) symbol_bonus: f32,
-    #[allow(dead_code)]
-    pub(crate) path_bonus: f32,
-    pub(crate) demotion_penalty: f32,
-    pub(crate) total_delta: f32,
 }
 
 impl<'a> Stage15Context<'a> {
@@ -1450,16 +1365,7 @@ impl<'a> Stage15Context<'a> {
             do_second,
             symbol_boost: opts.symbol_boost,
             path_boost: opts.path_boost,
-            second_chunk_boost: opts.second_chunk_boost,
         }
-    }
-
-    pub(crate) fn from_opts(query: &'a str, opts: &SearchOpts) -> Self {
-        let has_sym = has_symbol_boost_terms(query);
-        let apply_boost = opts.symbol_boost.is_finite() && opts.symbol_boost > 0.0 && has_sym;
-        let apply_path =
-            opts.path_boost.is_finite() && opts.path_boost > 0.0 && has_path_boost_terms(query);
-        Self::new(query, opts, apply_boost, apply_path)
     }
 
     #[inline]
@@ -1467,25 +1373,16 @@ impl<'a> Stage15Context<'a> {
         self.do_sym || self.do_path || self.do_boil || self.do_i18n || self.do_second
     }
 
-    /// Compute the exact per-chunk Stage-1.5 additive delta in `f32` matching
-    /// production `materialize_and_postprocess` bit-for-bit.
+    /// What the boosts and demotions add to a chunk's score.
     #[inline]
-    pub(crate) fn chunk_delta(&self, hit: &RankedHit) -> Stage15Delta {
+    pub(crate) fn chunk_delta(&self, hit: &RankedHit) -> f32 {
         let mut delta = 0.0f32;
-        let symbol_bonus = if self.do_sym {
-            let b = symbol_bonus_for(hit, &self.sym_terms, self.symbol_boost);
-            delta += b;
-            b
-        } else {
-            0.0
-        };
-        let path_bonus = if self.do_path {
-            let b = path_bonus_for(hit, &self.path_terms, self.path_boost);
-            delta += b;
-            b
-        } else {
-            0.0
-        };
+        if self.do_sym {
+            delta += symbol_bonus_for(hit, &self.sym_terms, self.symbol_boost);
+        }
+        if self.do_path {
+            delta += path_bonus_for(hit, &self.path_terms, self.path_boost);
+        }
         let path = crate::eval::chunk_path(&hit.id);
         let is_boil = is_boilerplate_path(path);
         let demote_boil = self.do_boil && is_boil;
@@ -1495,18 +1392,10 @@ impl<'a> Stage15Context<'a> {
         } else {
             false
         };
-        let demotion_penalty = if demote_boil || demote_i18n {
+        if demote_boil || demote_i18n {
             delta -= 0.12;
-            0.12f32
-        } else {
-            0.0f32
-        };
-        Stage15Delta {
-            symbol_bonus,
-            path_bonus,
-            demotion_penalty,
-            total_delta: delta,
         }
+        delta
     }
 }
 
@@ -1583,8 +1472,8 @@ fn materialize_and_postprocess<H>(
         }
         let mut hit = to_ranked(h);
         let d = ctx.chunk_delta(&hit);
-        if d.total_delta != 0.0 {
-            hit.score += d.total_delta;
+        if d != 0.0 {
+            hit.score += d;
         }
         results.push(hit);
         if !do_second && results.len() >= next_check {
@@ -1698,44 +1587,6 @@ pub fn run_ranked(
     }
 }
 
-/// Query embed and BM25 do not depend on each other. Encode on this
-/// thread (the GPU context stays where the model was warmed up) and run WAND on a
-/// helper thread; IVF/fusion still wait for the vector.
-#[cfg(feature = "semantic")]
-fn embed_and_bm25<I: crate::indexer::SearchableIndex + ?Sized>(
-    disk: &I,
-    embedder: &dyn QueryEncoder,
-    query: &str,
-    bm25_query: &str,
-    k: usize,
-) -> anyhow::Result<(
-    Vec<f32>,
-    Vec<crate::block_max_wand::SearchHit>,
-    crate::block_max_wand::SearchStats,
-    f64,
-    f64,
-)> {
-    if embedder.cheap_query(query) {
-        // Cached vectors and static lookups have no inference to overlap.
-        // Keep lexical work here instead of paying for a short-lived helper.
-        let t_embed = Instant::now();
-        let qvec = embedder.embed_query(query)?;
-        let embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
-        let (hits, stats, bm25_ms) = searcher::search_hits(disk, bm25_query, k);
-        return Ok((qvec, hits, stats, bm25_ms, embed_ms));
-    }
-    std::thread::scope(|s| {
-        let bm25 = s.spawn(|| searcher::search_hits(disk, bm25_query, k));
-        let t_embed = Instant::now();
-        let qvec = embedder.embed_query(query)?;
-        let embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
-        let (hits, stats, bm25_ms) = bm25
-            .join()
-            .map_err(|_| anyhow::anyhow!("BM25 helper thread panicked"))?;
-        Ok((qvec, hits, stats, bm25_ms, embed_ms))
-    })
-}
-
 #[cfg(feature = "semantic")]
 pub fn run_ranked_with(
     index: &searcher::AnyIndex,
@@ -1749,8 +1600,8 @@ pub fn run_ranked_with(
 
 /// As [`run_ranked_with`], restricted to a [`DocScope`] built by
 /// [`searcher::AnyIndex::scope`] on this same index. The scope is applied
-/// inside BM25 and the vector pool, so the fused top-k is exact within the
-/// scope and score normalization sees in-scope candidates only.
+/// while scoring, so the top-k is exact within it and the lexical scale
+/// comes from in-scope documents only.
 #[cfg(feature = "semantic")]
 pub fn run_ranked_scoped(
     index: &searcher::AnyIndex,
@@ -1760,394 +1611,27 @@ pub fn run_ranked_scoped(
     opts: &SearchOpts,
     scope: Option<&DocScope>,
 ) -> anyhow::Result<RankedRun> {
-    use crate::hybrid;
-    use crate::indexer::SearchableIndex as _;
     // Lexical search does not go through the encoder; callers route it to
-    // `AnyIndex::search`. Reject it here rather than panic (single layout)
-    // or silently run hybrid fusion (segmented layout).
+    // `AnyIndex::search`.
     anyhow::ensure!(
         opts.mode != RankMode::Bm25,
-        "run_ranked_scoped needs a hybrid, rerank or semantic mode; use AnyIndex::search for bm25"
+        "run_ranked_scoped needs a hybrid or semantic mode; use AnyIndex::search for bm25"
     );
-    if opts.mode == RankMode::LambdaMart {
-        use crate::ltr;
-        anyhow::ensure!(
-            top_k <= ltr::LTR_DEFAULT_POOL_DEPTH,
-            "LambdaMART supports top_k <= 50"
-        );
-        anyhow::ensure!(
-            opts.max_per_file == 1 && opts.semantic_candidates == 200
-                && matches!(opts.fusion, FusionArg::Weighted) && opts.alpha == 0.25,
-            "LambdaMART requires max_per_file=1, semantic_candidates=200, weighted fusion and alpha=0.25"
-        );
-        let hybrid = SearchOpts {
-            mode: RankMode::Hybrid,
-            ..*opts
-        };
-        let total = Instant::now();
-        if top_k == 0 {
-            return run_ranked_scoped(index, embedder, query, 0, &hybrid, scope);
-        }
-        let (trace, mut run) = retrieve_ltr(
-            index,
-            embedder,
-            query,
-            top_k,
-            ltr::LTR_DEFAULT_POOL_DEPTH,
-            ltr::MODEL_EXPANSION,
-            &hybrid,
-            scope,
-        )?;
-        let score = Instant::now();
-        run.results = ltr::rerank(trace, top_k);
-        run.score_ms += score.elapsed().as_secs_f64() * 1000.0;
-        run.total_ms = total.elapsed().as_secs_f64() * 1000.0;
-        return Ok(run);
-    }
-    if index.as_single().is_none() {
-        return run_ranked_segmented(index, embedder, query, top_k, opts, scope);
-    }
-    let embeddings = index
-        .embeddings()
-        .context("no embeddings.bin — run `embed --index ... --input ...` first")?;
-    embeddings.validate_live(|_| true)?;
-    let disk = index
-        .as_single()
-        .context("hybrid/semantic modes currently support a single (non-segmented) index")?;
-    let scoped = scope.map(|s| crate::scope::Scoped {
-        inner: disk,
-        allowed: s.segment_bits(0),
-    });
-    let accept = scope.map(|s| move |doc: u32| s.contains(0, doc));
-    let accept_ref: Option<&dyn Fn(u32) -> bool> = accept.as_ref().map(|f| f as &dyn Fn(u32) -> bool);
-    let bm25_index: &dyn crate::indexer::SearchableIndex = match &scoped {
-        Some(view) => view,
-        None => disk,
-    };
-
     let total = Instant::now();
-    if top_k == 0 {
-        return Ok(RankedRun {
-            results: Vec::new(),
-            stats: crate::block_max_wand::SearchStats {
-                num_docs_total: disk.num_docs(),
-                ..Default::default()
-            },
-            bm25_ms: 0.0,
-            embed_ms: 0.0,
-            score_ms: 0.0,
-            vector_stats: None,
-            total_ms: total.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-    let clean_owned;
-    let effective_query = if opts.clean_query_boilerplate {
-        clean_owned = strip_query_boilerplate(query);
-        clean_owned.as_ref()
-    } else {
-        query
-    };
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(effective_query);
-        bm25_query_owned.as_str()
-    } else {
-        effective_query
-    };
-    let apply_boost = opts.symbol_boost.is_finite()
-        && opts.symbol_boost > 0.0
-        && has_symbol_boost_terms(effective_query);
-    let apply_path = opts.path_boost.is_finite()
-        && opts.path_boost > 0.0
-        && has_path_boost_terms(effective_query);
-    let post_process = opts.max_per_file > 0
-        || apply_boost
-        || apply_path
-        || opts.demote_boilerplate
-        || opts.demote_localized_docs
-        || (opts.second_chunk_boost.is_finite() && opts.second_chunk_boost > 0.0);
-    let fuse_k = if post_process { usize::MAX } else { top_k };
-
-    let (hits, stats, bm25_ms, embed_ms, score_ms) = match opts.mode {
-        RankMode::Bm25 | RankMode::LambdaMart => unreachable!("handled by run_ranked_scoped"),
-        RankMode::Hybrid => {
-            let pool = opts.semantic_candidates.max(top_k);
-            let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
-                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, pool)?;
-            let t_score = Instant::now();
-            let fused = hybrid::merge_retrieve_ivf_filtered(
-                &bm25_hits,
-                embeddings,
-                &qvec,
-                fusion_from(opts),
-                fuse_k,
-                pool,
-                if opts.exact_vectors {
-                    None
-                } else {
-                    index.ivf()
-                },
-                opts.nprobe,
-                choose_pq(index, opts, top_k),
-                accept_ref,
-            );
-            let score_ms = t_score.elapsed().as_secs_f64() * 1000.0;
-            (fused, stats, bm25_ms, embed_ms, score_ms)
-        }
-        RankMode::Rerank => {
-            let candidates = opts.semantic_candidates.max(top_k);
-            let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
-                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, candidates)?;
-            let t_score = Instant::now();
-            let fused = hybrid::rerank(&bm25_hits, embeddings, &qvec, fusion_from(opts), fuse_k);
-            let score_ms = t_score.elapsed().as_secs_f64() * 1000.0;
-            (fused, stats, bm25_ms, embed_ms, score_ms)
-        }
-        RankMode::Semantic => {
-            let t_embed = Instant::now();
-            let qvec = embedder.embed_query(effective_query)?;
-            let embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
-            let t_score = Instant::now();
-            let sem_k = if post_process {
-                opts.semantic_candidates.max(top_k)
-            } else {
-                top_k
-            };
-            let fused = hybrid::semantic_pool_filtered(
-                embeddings,
-                &qvec,
-                sem_k,
-                if opts.exact_vectors {
-                    None
-                } else {
-                    index.ivf()
-                },
-                opts.nprobe,
-                choose_pq(index, opts, top_k),
-                accept_ref,
-            );
-            let score_ms = t_score.elapsed().as_secs_f64() * 1000.0;
-            (
-                fused,
-                crate::block_max_wand::SearchStats {
-                    num_docs_total: disk.num_docs(),
-                    ..Default::default()
-                },
-                0.0,
-                embed_ms,
-                score_ms,
-            )
-        }
-    };
-    let results = materialize_and_postprocess(
+    let text = effective_query(query, opts);
+    let (hits, mut run) = retrieve(index, embedder, &text, top_k, opts, scope)?;
+    let post = Instant::now();
+    run.results = materialize_and_postprocess(
         hits,
         top_k,
-        effective_query,
+        &text,
         opts,
-        apply_boost,
-        apply_path,
+        opts.symbol_boost.is_finite() && opts.symbol_boost > 0.0 && has_symbol_boost_terms(&text),
+        opts.path_boost.is_finite() && opts.path_boost > 0.0 && has_path_boost_terms(&text),
         |h| h.score,
         |h| {
-            let s = disk.doc_summary(h.doc_id);
-            RankedHit {
-                id: s.id,
-                title: s.title,
-                score: h.score,
-                bm25: h.bm25,
-                semantic: h.semantic,
-            }
-        },
-    );
-    Ok(RankedRun {
-        results,
-        stats,
-        bm25_ms,
-        embed_ms,
-        score_ms,
-        vector_stats: None,
-        total_ms: total.elapsed().as_secs_f64() * 1000.0,
-    })
-}
-
-#[cfg(feature = "semantic")]
-fn segmented_candidates(
-    seg: &crate::segments::SegmentedIndex,
-    embedder: &dyn QueryEncoder,
-    effective_query: &str,
-    bm25_query: &str,
-    pool: usize,
-    opts: &SearchOpts,
-    scope: Option<&DocScope>,
-) -> anyhow::Result<(
-    Vec<f32>,
-    Vec<(usize, u32, f32)>,
-    crate::block_max_wand::SearchStats,
-    f64,
-    f64,
-)> {
-    let lexical = || {
-        let t = Instant::now();
-        let (hits, stats) = if opts.mode == RankMode::Semantic {
-            (Vec::new(), crate::block_max_wand::SearchStats::default())
-        } else {
-            seg.search_hits_raw_scoped(bm25_query, pool, scope)
-        };
-        (hits, stats, t.elapsed().as_secs_f64() * 1000.0)
-    };
-    let encode = || -> anyhow::Result<_> {
-        let t = Instant::now();
-        let qvec = embedder.embed_query(effective_query)?;
-        Ok((qvec, t.elapsed().as_secs_f64() * 1000.0))
-    };
-    // Only spawn a helper when there is inference to overlap: neither a cheap
-    // lookup nor semantic-only retrieval benefits from creating a BM25 thread.
-    if opts.mode == RankMode::Semantic || embedder.cheap_query(effective_query) {
-        let (qvec, embed_ms) = encode()?;
-        let (hits, stats, bm25_ms) = lexical();
-        Ok((qvec, hits, stats, embed_ms, bm25_ms))
-    } else {
-        std::thread::scope(|scope| {
-            let bm25 = scope.spawn(lexical);
-            let (qvec, embed_ms) = encode()?;
-            let (hits, stats, bm25_ms) = bm25
-                .join()
-                .map_err(|_| anyhow::anyhow!("BM25 helper thread panicked"))?;
-            Ok::<_, anyhow::Error>((qvec, hits, stats, embed_ms, bm25_ms))
-        })
-    }
-}
-
-/// Ranked retrieval over a segmented index: BM25 across segments plus an
-/// graph-routed semantic pool (exact scans for segments without graphs or on
-/// explicit request), fused like the single-index path. No segmented IVF/PQ.
-#[cfg(feature = "semantic")]
-fn run_ranked_segmented(
-    index: &searcher::AnyIndex,
-    embedder: &dyn QueryEncoder,
-    query: &str,
-    top_k: usize,
-    opts: &SearchOpts,
-    scope: Option<&DocScope>,
-) -> anyhow::Result<RankedRun> {
-    use crate::hybrid;
-
-    let seg = match index.kind() {
-        searcher::IndexKind::Segmented(seg) => seg,
-        searcher::IndexKind::Single(_) => unreachable!("caller checked"),
-    };
-    let stores = index
-        .segment_stores()
-        .context("segmented index has no embeddings; rebuild with --segmented (not --lexical)")?;
-
-    for (si, store) in stores.stores.iter().enumerate() {
-        if let Some(store) = store {
-            store.validate_live(|id| seg.is_live(si, id))?;
-        }
-    }
-    let total = Instant::now();
-    if top_k == 0 {
-        return Ok(RankedRun {
-            results: Vec::new(),
-            stats: crate::block_max_wand::SearchStats {
-                num_docs_total: index.num_docs() as usize,
-                ..Default::default()
-            },
-            bm25_ms: 0.0,
-            embed_ms: 0.0,
-            score_ms: 0.0,
-            vector_stats: None,
-            total_ms: total.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-    let pool = opts.semantic_candidates.max(top_k);
-
-    let clean_owned;
-    let effective_query = if opts.clean_query_boilerplate {
-        clean_owned = strip_query_boilerplate(query);
-        clean_owned.as_ref()
-    } else {
-        query
-    };
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(effective_query);
-        bm25_query_owned.as_str()
-    } else {
-        effective_query
-    };
-
-    let (qvec, bm25_hits, mut stats, embed_ms, bm25_ms) =
-        segmented_candidates(seg, embedder, effective_query, bm25_query, pool, opts, scope)?;
-    let t_score = Instant::now();
-    let live = |si: usize, doc: u32| {
-        seg.is_live(si, doc) && scope.is_none_or(|s| s.contains(si, doc))
-    };
-    let apply_boost = opts.symbol_boost.is_finite()
-        && opts.symbol_boost > 0.0
-        && has_symbol_boost_terms(effective_query);
-    let apply_path = opts.path_boost.is_finite()
-        && opts.path_boost > 0.0
-        && has_path_boost_terms(effective_query);
-    let post_process = opts.max_per_file > 0
-        || apply_boost
-        || apply_path
-        || opts.demote_boilerplate
-        || opts.demote_localized_docs
-        || (opts.second_chunk_boost.is_finite() && opts.second_chunk_boost > 0.0);
-    // Keep the full union (<= 2*pool) before boost/diversification so candidates
-    // promoted by symbol_boost or file diversity are never prematurely dropped.
-    let fuse_k = if post_process { usize::MAX } else { top_k };
-    let mut vector_stats = None;
-    let hits = match opts.mode {
-        RankMode::Semantic => {
-            let sem_k = if post_process { pool.max(top_k) } else { top_k };
-            let (mut sem, work) = hybrid::segmented_semantic_pool_scoped(
-                stores,
-                &live,
-                scope,
-                &qvec,
-                sem_k,
-                opts.ann_ef,
-                opts.exact_vectors,
-            );
-            vector_stats = Some(work);
-            sem.truncate(sem_k);
-            sem
-        }
-        RankMode::Rerank => {
-            // Cosine only on the BM25 candidates.
-            hybrid::segmented_rerank(
-                &bm25_hits,
-                stores,
-                &qvec,
-                fusion_from(opts),
-                fuse_k,
-            )
-        }
-        _ => {
-            let (sem, work) = hybrid::segmented_semantic_pool_scoped(
-                stores,
-                &live,
-                scope,
-                &qvec,
-                pool,
-                opts.ann_ef,
-                opts.exact_vectors,
-            );
-            vector_stats = Some(work);
-            hybrid::segmented_fuse(&bm25_hits, sem, stores, &qvec, fusion_from(opts), fuse_k)
-        }
-    };
-    let results = materialize_and_postprocess(
-        hits,
-        top_k,
-        effective_query,
-        opts,
-        apply_boost,
-        apply_path,
-        |h| h.score,
-        |h| {
-            let summary = seg.doc_summary_in(h.segment, h.doc_id);
+            use crate::indexer::SearchableIndex as _;
+            let summary = index.segment(h.segment).doc_summary(h.doc_id);
             RankedHit {
                 id: summary.id,
                 title: summary.title,
@@ -2157,104 +1641,41 @@ fn run_ranked_segmented(
             }
         },
     );
-    let score_ms = t_score.elapsed().as_secs_f64() * 1000.0;
-    stats.num_docs_total = index.num_docs() as usize;
-    Ok(RankedRun {
-        results,
-        stats,
-        bm25_ms,
-        embed_ms,
-        score_ms,
-        vector_stats,
-        total_ms: total.elapsed().as_secs_f64() * 1000.0,
-    })
+    run.score_ms += post.elapsed().as_secs_f64() * 1000.0;
+    run.total_ms = total.elapsed().as_secs_f64() * 1000.0;
+    Ok(run)
 }
 
-pub(crate) fn extract_path_terms_crate(query: &str) -> Vec<&str> {
-    extract_path_terms(query)
-}
-
-pub(crate) fn path_bonus_for_crate(hit: &RankedHit, q_terms: &[&str], boost: f32) -> f32 {
-    path_bonus_for(hit, q_terms, boost)
-}
-
-/// Run the exact production Stage-1 `Hybrid` retrieval path (with full live
-/// embedding validation) and extract a versioned canonical Stage-2A LTR feature
-/// trace (shared 1-for-1 between offline trace export and serving).
-///
-/// Explicitly restricted to `RankMode::Hybrid` and `opts.max_per_file == 1`
-/// (unique-file reranking with exact production overflow backfill preserved in
-/// `LtrTrace::overflow`).
 #[cfg(feature = "semantic")]
-pub fn run_ltr_trace_scoped<E: QueryEncoder>(
-    index: &searcher::AnyIndex,
-    embedder: &E,
-    query: &str,
-    serve_top_k: usize,
-    top_n: usize,
-    rrf_union_expand: usize,
-    opts: &SearchOpts,
-    scope: Option<&crate::scope::DocScope>,
-) -> anyhow::Result<crate::ltr::LtrTrace> {
-    Ok(retrieve_ltr(
-        index,
-        embedder,
-        query,
-        serve_top_k,
-        top_n,
-        rrf_union_expand,
-        opts,
-        scope,
-    )?
-    .0)
+fn effective_query<'a>(query: &'a str, opts: &SearchOpts) -> std::borrow::Cow<'a, str> {
+    if opts.clean_query_boilerplate {
+        strip_query_boilerplate(query)
+    } else {
+        query.into()
+    }
 }
 
-// Offline traces and serving share candidate generation, validation and feature extraction.
+/// The best `max(semantic_candidates, top_k)` chunks by joint score, and a
+/// [`RankedRun`] with everything but its results.
 #[cfg(feature = "semantic")]
-fn retrieve_ltr(
+fn retrieve(
     index: &searcher::AnyIndex,
     embedder: &dyn QueryEncoder,
     query: &str,
-    serve_top_k: usize,
-    top_n: usize,
-    rrf_union_expand: usize,
+    top_k: usize,
     opts: &SearchOpts,
-    scope: Option<&crate::scope::DocScope>,
-) -> anyhow::Result<(crate::ltr::LtrTrace, RankedRun)> {
-    if opts.mode != RankMode::Hybrid {
-        anyhow::bail!(
-            "Stage-2A LTR trace/reranking requires RankMode::Hybrid (got {:?})",
-            opts.mode
-        );
-    }
-    if opts.max_per_file != 1 {
-        anyhow::bail!(
-            "Stage-2A LTR trace/reranking requires max_per_file == 1 (got {})",
-            opts.max_per_file
-        );
-    }
-
-    // Validate live embedding stores identically to `run_ranked_scoped` /
-    // `run_ranked_segmented` BEFORE returning early on `top_n == 0`.
-    match index.kind() {
-        searcher::IndexKind::Segmented(seg) => {
-            let stores = index.segment_stores().context(
-                "segmented index has no embeddings; rebuild with --segmented (not --lexical)",
-            )?;
-            for (si, store) in stores.stores.iter().enumerate() {
-                if let Some(store) = store {
-                    store.validate_live(|id| seg.is_live(si, id))?;
-                }
-            }
-        }
-        searcher::IndexKind::Single(_) => {
-            let embeddings = index
-                .embeddings()
-                .context("no embeddings.bin — run `embed --index ... --input ...` first")?;
-            embeddings.validate_live(|_| true)?;
+    scope: Option<&DocScope>,
+) -> anyhow::Result<(Vec<crate::hybrid::Hit>, RankedRun)> {
+    use crate::hybrid::{self, Lexical};
+    anyhow::ensure!(
+        index.has_vectors(),
+        "the index has no embeddings; rebuild it with embeddings (not --lexical)"
+    );
+    for (si, store) in index.stores().iter().enumerate() {
+        if let Some(store) = store {
+            store.validate_live(|id| index.is_live_coord(si, id))?;
         }
     }
-
     let mut run = RankedRun {
         results: Vec::new(),
         stats: crate::block_max_wand::SearchStats {
@@ -2267,147 +1688,90 @@ fn retrieve_ltr(
         vector_stats: None,
         total_ms: 0.0,
     };
-    if top_n == 0 {
-        return Ok((
-            crate::ltr::extract_ltr_trace(index, query, Vec::new(), opts, 0, rrf_union_expand),
-            run,
-        ));
+    if top_k == 0 {
+        return Ok((Vec::new(), run));
     }
-
-    // Retrieve exactly what serving `serve_top_k` would (run_ranked_scoped
-    // pools `semantic_candidates.max(top_k)`), so the traced candidates and
-    // their pool-normalized features are the served ones; `top_n` only
-    // decides how many of them become rows.
-    let pool = opts.semantic_candidates.max(serve_top_k);
-    let clean_owned;
-    let effective_query = if opts.clean_query_boilerplate {
-        clean_owned = strip_query_boilerplate(query);
-        clean_owned.as_ref()
+    let live = |si: usize, doc: u32| {
+        index.is_live_coord(si, doc) && scope.is_none_or(|s| s.contains(si, doc))
+    };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let words = || {
+        let t = Instant::now();
+        let filtered = opts.filter_bm25_fillers.then(|| strip_bm25_fillers(query));
+        let lexical = Lexical::score(index, filtered.as_deref().unwrap_or(query), &live);
+        (lexical, ms(t))
+    };
+    let encode = || {
+        let t = Instant::now();
+        embedder.embed_query(query).map(|v| (v, ms(t)))
+    };
+    // The two halves of the query do not depend on each other. Encode on this
+    // thread (the GPU context stays where the model was warmed up); spawn a
+    // helper only when there is inference to overlap.
+    let (qvec, lexical);
+    if opts.mode == RankMode::Semantic {
+        (qvec, run.embed_ms) = encode()?;
+        lexical = Lexical::default();
+    } else if embedder.cheap_query(query) {
+        (qvec, run.embed_ms) = encode()?;
+        (lexical, run.bm25_ms) = words();
     } else {
-        query
-    };
-    let bm25_query_owned;
-    let bm25_query = if opts.filter_bm25_fillers {
-        bm25_query_owned = strip_bm25_fillers(effective_query);
-        bm25_query_owned.as_str()
-    } else {
-        effective_query
-    };
-
-    let score_started;
-    let detailed = match index.kind() {
-        searcher::IndexKind::Segmented(seg) => {
-            let stores = index.segment_stores().expect("validated above");
-            let (qvec, bm25_hits, stats, embed_ms, bm25_ms) = segmented_candidates(
-                seg,
-                embedder,
-                effective_query,
-                bm25_query,
-                pool,
-                opts,
-                scope,
-            )?;
-            run.stats = stats;
-            run.stats.num_docs_total = index.num_docs() as usize;
-            run.embed_ms = embed_ms;
-            run.bm25_ms = bm25_ms;
-            score_started = Instant::now();
-            let live = |si: usize, doc: u32| {
-                seg.is_live(si, doc) && scope.is_none_or(|s| s.contains(si, doc))
-            };
-            let (sem, work) = crate::hybrid::segmented_semantic_pool_scoped(
-                stores,
-                &live,
-                scope,
-                &qvec,
-                pool,
-                opts.ann_ef,
-                opts.exact_vectors,
-            );
-            run.vector_stats = Some(work);
-            crate::hybrid::segmented_fuse_detailed(
-                &bm25_hits,
-                sem,
-                stores,
-                &qvec,
-                fusion_from(opts),
-                usize::MAX,
-            )
-        }
-        searcher::IndexKind::Single(disk) => {
-            let embeddings = index.embeddings().expect("validated above");
-            let scoped = scope.map(|s| crate::scope::Scoped {
-                inner: disk.as_ref(),
-                allowed: s.segment_bits(0),
-            });
-            let accept = scope.map(|s| move |doc: u32| s.contains(0, doc));
-            let accept_ref: Option<&dyn Fn(u32) -> bool> =
-                accept.as_ref().map(|f| f as &dyn Fn(u32) -> bool);
-            let bm25_index: &dyn crate::indexer::SearchableIndex = match &scoped {
-                Some(view) => view,
-                None => disk.as_ref(),
-            };
-            let (qvec, bm25_hits, stats, bm25_ms, embed_ms) =
-                embed_and_bm25(bm25_index, embedder, effective_query, bm25_query, pool)?;
-            run.stats = stats;
-            run.embed_ms = embed_ms;
-            run.bm25_ms = bm25_ms;
-            score_started = Instant::now();
-            crate::hybrid::merge_retrieve_ivf_filtered_detailed(
-                &bm25_hits,
-                embeddings,
-                &qvec,
-                fusion_from(opts),
-                usize::MAX,
-                pool,
-                if opts.exact_vectors {
-                    None
-                } else {
-                    index.ivf()
-                },
-                opts.nprobe,
-                choose_pq(index, opts, serve_top_k),
-                accept_ref,
-            )
-        }
-    };
-
-    let trace = crate::ltr::extract_ltr_trace(
-        index,
-        effective_query,
-        detailed,
-        opts,
-        top_n,
-        rrf_union_expand,
+        ((qvec, run.embed_ms), (lexical, run.bm25_ms)) = std::thread::scope(|s| {
+            let words = s.spawn(words);
+            let encoded = encode()?;
+            let words = words.join().map_err(|_| anyhow::anyhow!("lexical helper thread panicked"))?;
+            anyhow::Ok((encoded, words))
+        })?;
+    }
+    anyhow::ensure!(
+        qvec.iter().all(|x| x.is_finite()),
+        "the encoder returned a non-finite query vector"
     );
-    run.score_ms = score_started.elapsed().as_secs_f64() * 1000.0;
-    Ok((trace, run))
+    let t = Instant::now();
+    let (hits, work) = hybrid::search(
+        index.stores(),
+        &lexical,
+        &live,
+        scope,
+        &qvec,
+        hybrid::Params {
+            alpha: if opts.mode == RankMode::Semantic { 0.0 } else { opts.alpha },
+            pool: opts.semantic_candidates.max(top_k),
+            ef: opts.ann_ef,
+            exact: opts.exact_vectors,
+            ivf: opts.ivf,
+        },
+    );
+    run.score_ms = ms(t);
+    run.vector_stats = Some(work);
+    if opts.mode != RankMode::Semantic {
+        run.stats = lexical.stats;
+    }
+    Ok((hits, run))
 }
 
 /// The retrieval knobs shared by every searching subcommand; flattened
 /// into each with `#[command(flatten)]` so adding a knob is one edit.
 #[derive(clap::Args, Clone, Copy)]
-pub struct FusionArgs {
-    /// HNSW search width for segmented vector retrieval (at least the requested
-    /// candidate pool). Larger values trade latency for recall.
+pub struct RankArgs {
+    /// HNSW search width in large segments (at least the requested candidate
+    /// pool). Larger values trade latency for recall.
     #[arg(long, default_value_t = crate::hnsw::DEFAULT_EF)]
     pub ann_ef: usize,
-    /// Exhaustive FP16 vector scoring: bypass HNSW and IVF candidate routing.
+    /// Score every vector exactly: bypass HNSW candidate routing.
     #[arg(long)]
     pub exact_vectors: bool,
-    /// Pool size: BM25 hits kept as helper, and encoder neighbors kept,
-    /// before fusion (`hybrid` / `rerank`).
-    #[arg(long, default_value_t = 200)]
+    /// Exact results like --exact-vectors, skipping vectors that provably
+    /// cannot matter. Needs `hips build-ivf`; other segments are scanned.
+    #[arg(long, conflicts_with = "exact_vectors")]
+    pub ivf: bool,
+    /// How many of the best-scoring chunks enter boosts and file diversity.
+    #[arg(long, default_value_t = 400)]
     pub semantic_candidates: usize,
-    /// Score fusion: min-max weighted mix, saturating BM25 mix, RRF, or weighted RRF.
-    #[arg(long, value_enum, default_value_t = FusionArg::Weighted)]
-    pub fusion: FusionArg,
-    /// BM25 weight for `weighted`, `saturated`, and `weighted-rrf` fusion (semantic weight is 1-alpha).
-    #[arg(long, default_value_t = 0.25)]
+    /// Weight of the lexical (BM25F) half of the score; the semantic half
+    /// gets 1 - alpha.
+    #[arg(long, default_value_t = 0.15)]
     pub alpha: f32,
-    /// RRF constant k (Cormack et al.) for `rrf` and `weighted-rrf` (scores normalized onto [0, 1]).
-    #[arg(long, default_value_t = 60.0)]
-    pub rrf_k: f32,
     /// Max chunks kept per unique file in pass 1 before backfilling to `top_k`
     /// (`0` disables per-file diversity capping).
     #[arg(long, default_value_t = 1)]
@@ -2427,36 +1791,24 @@ pub struct FusionArgs {
     /// Disable stripping GitHub issue/PR template boilerplate from long queries (ranked modes only).
     #[arg(long)]
     pub no_clean_query_boilerplate: bool,
-    /// IVF lists to probe (0 = auto). Encoder retrieval uses the same
-    /// inverted-file cluster postings as stored in `ivf.bin`.
-    #[arg(long, default_value_t = 0)]
-    pub nprobe: usize,
-    /// Kept for compatibility: PQ scoring is never auto-selected (measured
-    /// recall collapse — see `choose_pq`), so search behaves the same with
-    /// or without this flag. `PqMode::Force` remains for benchmarks.
-    #[arg(long)]
-    pub no_pq: bool,
 }
 
 impl Default for SearchOpts {
     /// Production defaults validated across OSS Python issues (129 snapshots, HNSW), real
     /// multi-language usage (dev + holdout + scoped path_glob), BEIR SciFact,
     /// and BEIR NFCorpus:
-    /// weighted fusion (alpha 0.25), two-pass per-file diversity cap (1/file
+    /// lexical weight 0.15 (chosen with hips-embed-v1 on 53 open source
+    /// repositories and 307 private queries, docs/embedding-model.md), two-pass per-file diversity cap (1/file
     /// with backfill), exact AST symbol/file-stem boost (0.06), multi-chunk
     /// file corroboration (0.05), and unrequested boilerplate demotion.
     fn default() -> Self {
         Self {
             mode: RankMode::Hybrid,
-            semantic_candidates: 200,
-            fusion: FusionArg::Weighted,
-            alpha: 0.25,
-            bm25_k: 10.0,
-            rrf_k: 60.0,
-            nprobe: 0,
-            pq: PqMode::Auto,
+            semantic_candidates: 400,
+            alpha: 0.15,
             ann_ef: crate::hnsw::DEFAULT_EF,
             exact_vectors: false,
+            ivf: false,
             filter_bm25_fillers: false,
             max_per_file: 1,
             symbol_boost: 0.06,
@@ -2469,23 +1821,15 @@ impl Default for SearchOpts {
     }
 }
 
-impl FusionArgs {
+impl RankArgs {
     pub fn to_opts(&self, mode: RankMode) -> SearchOpts {
         SearchOpts {
             mode,
             semantic_candidates: self.semantic_candidates,
-            fusion: self.fusion,
             alpha: self.alpha,
-            bm25_k: 10.0,
-            rrf_k: self.rrf_k,
-            nprobe: self.nprobe,
-            pq: if self.no_pq {
-                PqMode::Off
-            } else {
-                PqMode::Auto
-            },
             ann_ef: self.ann_ef,
             exact_vectors: self.exact_vectors,
+            ivf: self.ivf,
             filter_bm25_fillers: false,
             max_per_file: self.max_per_file,
             symbol_boost: self.symbol_boost,

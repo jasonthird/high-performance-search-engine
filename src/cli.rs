@@ -38,8 +38,8 @@ impl From<ReorderArg> for ReorderStrategy {
     }
 }
 pub use crate::query::{
-    require_semantic, FusionArgs,
-    run_ranked, FusionArg, PqMode, RankMode, RankedHit, RankedRun, SearchOpts,
+    require_semantic, RankArgs,
+    run_ranked, RankMode, RankedHit, RankedRun, SearchOpts,
 };
 #[cfg(feature = "semantic")]
 pub use crate::query::run_ranked_with;
@@ -65,6 +65,12 @@ enum Command {
     /// re-encoding. Small segments keep exact scans. Readers should reopen
     /// their index after this command completes.
     BuildAnn {
+        #[arg(long)]
+        index: PathBuf,
+    },
+    /// Turn on lossless vector pruning for an index: build its data for large
+    /// segments now and keep it up to date from then on. Used by --ivf.
+    BuildIvf {
         #[arg(long)]
         index: PathBuf,
     },
@@ -97,11 +103,6 @@ enum Command {
         /// `--features semantic`).
         #[arg(long)]
         embed: bool,
-        /// IVF cluster count (0 = ~2√N). Built next to embeddings when
-        /// `--embed` is set. Cluster lists use the same compressed
-        /// posting-block format as BM25.
-        #[arg(long, default_value_t = 0)]
-        ivf_clusters: usize,
     },
     /// Index a source tree for code search: walk the repo (honouring
     /// .gitignore), split files into declaration-sized chunks that keep
@@ -121,13 +122,6 @@ enum Command {
         /// BM25F weight for each of path, parent and symbol (body weight 1).
         #[arg(long, default_value_t = 2)]
         title_weight: u32,
-        /// IVF cluster count (0 = ~2\u{221a}N).
-        #[arg(long, default_value_t = 0)]
-        ivf_clusters: usize,
-        /// Retrain the IVF/PQ quantizer instead of reusing the trained one.
-        /// A normal rebuild reuses it, which is what makes small edits fast.
-        #[arg(long)]
-        retrain: bool,
         /// Legacy single-index layout: every rebuild reprocesses the whole
         /// tree. The default is segmented — edits append a segment and
         /// tombstone stale chunks, so reindex cost tracks the edit.
@@ -180,7 +174,7 @@ enum Command {
         #[arg(long, default_value_t = 15)]
         top_k: usize,
 #[command(flatten)]
-        knobs: FusionArgs,
+        knobs: RankArgs,
     },
     /// Search an index from the command line (Block-Max WAND).
     Search {
@@ -203,12 +197,11 @@ enum Command {
         /// `--url 'https://en.wikipedia.org/?curid={id}'`.
         #[arg(long)]
         url: Option<String>,
-        /// Ranking mode: embedding-first hybrid (default: encoder over all
-        /// vectors + BM25 helper), lexical BM25, BM25-then-rerank, or
-        /// encoder-only. Use lambdamart for learned hybrid reranking (top 50).
+        /// Ranking mode: hybrid (default: one score over embeddings and
+        /// BM25F term weights), lexical BM25, or encoder-only.
         /// Hybrid falls back to BM25 (with a note) when the
         /// index has no embeddings or encoder initialization fails. Explicit
-        /// semantic/rerank/lambdamart modes fail if semantic execution is unavailable.
+        /// semantic mode fails if semantic execution is unavailable.
         #[arg(long, value_enum, default_value_t = RankMode::Hybrid)]
         mode: RankMode,
         /// Also accepted as an alias for `--mode hybrid`.
@@ -222,7 +215,7 @@ enum Command {
         #[arg(long)]
         json: bool,
 #[command(flatten)]
-        knobs: FusionArgs,
+        knobs: RankArgs,
     },
     /// Precompute CodeRankEmbed vectors for an existing index (needs
     /// `--features semantic`). Writes `<index>/embeddings.bin`.
@@ -247,7 +240,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         top_k: usize,
 #[command(flatten)]
-        knobs: FusionArgs,
+        knobs: RankArgs,
     },
     /// Interactive query prompt: load the index once, then type queries and
     /// see results + per-query latency live. `\bench N` repeats the last
@@ -387,7 +380,7 @@ enum Command {
         #[arg(long)]
         hybrid: bool,
 #[command(flatten)]
-        knobs: FusionArgs,
+        knobs: RankArgs,
         /// Repeat the hybrid timing sweep over these candidate counts
         /// (comma-separated). Empty means just `--semantic-candidates`.
         #[arg(long, default_value = "")]
@@ -452,6 +445,11 @@ pub fn run() -> anyhow::Result<()> {
             println!("built HNSW graphs for {built} segments; reopen readers to use them");
             Ok(())
         }
+        Command::BuildIvf { index } => {
+            let built = crate::ivf::enable(&index)?;
+            println!("built IVF data for {built} segments; reopen readers and search with --ivf");
+            Ok(())
+        }
         Command::Index {
             input,
             out,
@@ -460,7 +458,6 @@ pub fn run() -> anyhow::Result<()> {
             external,
             code,
             embed,
-            ivf_clusters,
         } => cmd_index(
             &input,
             &out,
@@ -469,23 +466,18 @@ pub fn run() -> anyhow::Result<()> {
             external,
             code,
             embed,
-            ivf_clusters,
         ),
         Command::IndexRepo {
             root,
             index,
             lexical,
             title_weight,
-            ivf_clusters,
-            retrain,
             single,
         } => cmd_index_repo(
             &root,
             index.as_deref(),
             !lexical,
             title_weight,
-            ivf_clusters,
-            retrain,
             !single,
         ),
         Command::EvalGen {
@@ -667,7 +659,6 @@ fn cmd_index(
     external: bool,
     code: bool,
     embed: bool,
-    ivf_clusters: usize,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         reorder != ReorderStrategy::BpGpu || cfg!(feature = "gpu"),
@@ -727,8 +718,7 @@ fn cmd_index(
     );
     if embed {
         let texts = embed_texts.context("internal error: embed texts were dropped")?;
-        let lens: Vec<u32> = index.docs().iter().map(|d| d.doc_len).collect();
-        cmd_write_embeddings(out, &texts, &lens, ivf_clusters)?;
+        cmd_write_embeddings(out, &texts)?;
     } else {
         remove_stale_vector_sidecars(out);
     }
@@ -918,8 +908,6 @@ fn cmd_index_repo(
     index: Option<&Path>,
     embed: bool,
     title_weight: u32,
-    ivf_clusters: usize,
-    retrain: bool,
     segmented: bool,
 ) -> anyhow::Result<()> {
     let index_dir = match index {
@@ -930,8 +918,6 @@ fn cmd_index_repo(
         embed: embed_or_degrade(embed),
         title_weight,
         reorder: ReorderStrategy::None,
-        ivf_clusters,
-        retrain,
         segmented,
         quiet: !crate::verbosity::verbose(),
     };
@@ -1077,8 +1063,6 @@ fn cmd_mcp(
             embed: embed_or_degrade(embed),
             title_weight: 2,
             reorder: ReorderStrategy::None,
-            ivf_clusters: 0,
-            retrain: false,
             segmented,
             // Build progress is useful during the first (slow) index; it
             // goes to stderr, since stdout carries the JSON-RPC frames.
@@ -1267,8 +1251,9 @@ fn cmd_search(
     }
     let s = &timed.stats;
     if let Some(v) = &timed.vector_stats {
-        println!("vector candidates: dot_products={} graph_segments={} exact_segments={} graph_fallbacks={}",
-            v.distance_computations, v.graph_segments, v.exact_segments, v.graph_fallbacks);
+        println!("vector candidates: dot_products={} graph_segments={} exact_segments={} graph_fallbacks={} ivf_segments={} ivf_skipped={}",
+            v.distance_computations, v.graph_segments, v.exact_segments, v.graph_fallbacks,
+            v.ivf_segments, v.ivf_skipped);
     }
     println!(
         "stats: docs_total={} query_terms={} postings_visited={} docs_scored={} blocks_visited={} blocks_skipped={}",
@@ -1764,8 +1749,6 @@ fn print_outcome(query: &str, outcome: &searcher::SearchOutcome, url_template: O
 fn cmd_write_embeddings(
     index_dir: &Path,
     texts: &[String],
-    doc_lens: &[u32],
-    ivf_clusters: usize,
 ) -> anyhow::Result<()> {
     require_semantic()?;
     #[cfg(feature = "semantic")]
@@ -1785,31 +1768,11 @@ fn cmd_write_embeddings(
             bytes as f64 / 1024.0,
             start.elapsed().as_secs_f64()
         );
-        let store = crate::embeddings::EmbeddingStore::open(index_dir)?;
-        let k = if ivf_clusters == 0 {
-            crate::ivf::default_num_clusters(n)
-        } else {
-            ivf_clusters
-        };
-        let ivf_bytes = crate::ivf::build_and_write(index_dir, &store, doc_lens, k)?;
-        println!(
-            "wrote {} ({} clusters, {} bytes, same inverted-file blocks as BM25)",
-            index_dir.join(crate::ivf::IVF_FILE).display(),
-            k,
-            ivf_bytes
-        );
-        let pq_bytes = crate::pq::build_and_write(index_dir, &store, 16)?;
-        println!(
-            "wrote {} (PQ M=16, 256 codes/subspace, {} bytes)",
-            index_dir.join(crate::pq::PQ_FILE).display(),
-            pq_bytes
-        );
-        let _ = start;
         Ok(())
     }
     #[cfg(not(feature = "semantic"))]
     {
-        let _ = (index_dir, texts, doc_lens, ivf_clusters);
+        let _ = (index_dir, texts);
         unreachable!()
     }
 }
@@ -1837,8 +1800,7 @@ fn cmd_embed(index_dir: &Path, input: &Path) -> anyhow::Result<()> {
                     .unwrap_or_else(|| format!("{}\n{}", summary.title, summary.id)),
             );
         }
-        let lens: Vec<u32> = (0..n as u32).map(|id| index.doc_len(id)).collect();
-        cmd_write_embeddings(index_dir, &texts, &lens, 0)
+        cmd_write_embeddings(index_dir, &texts)
     }
     #[cfg(not(feature = "semantic"))]
     {
@@ -1859,7 +1821,7 @@ fn cmd_eval_code(
     let index = searcher::AnyIndex::open(index_dir)?;
     // Lexical-only eval works on any index and needs no model; the
     // semantic modes additionally need embeddings.bin and the encoder.
-    let lexical_only = index.embeddings().is_none();
+    let lexical_only = !index.has_vectors();
     if !lexical_only {
         require_semantic()?;
     }
@@ -1876,7 +1838,6 @@ fn cmd_eval_code(
         vec![
             RankMode::Bm25,
             RankMode::Semantic,
-            RankMode::Rerank,
             RankMode::Hybrid,
         ]
     };
@@ -2209,7 +2170,7 @@ fn cmd_bench(
         if counts.is_empty() {
             counts.push(opts.semantic_candidates);
         }
-        let emb_bytes = index.embeddings().map(|e| e.size_bytes()).unwrap_or(0);
+        let emb_bytes = index.stores().iter().flatten().map(|s| s.size_bytes()).sum::<u64>();
         println!(
             "hybrid bench: {} queries, lexical index {} bytes, embeddings.bin {} bytes ({:.1} KB), RSS ~{}",
             queries.len(),

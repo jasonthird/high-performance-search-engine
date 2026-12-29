@@ -349,7 +349,7 @@ pub fn build_index_external(
     let postings_size = postings_writer.commit().context("failed to write postings")?;
     storage::write_ids_file(out_dir, id_hashes.into_iter())?;
     storage::write_hashes_file(out_dir, content_hashes.into_iter())?;
-    let meta_size = storage::write_meta(&meta, None, (&dict_groups, &dict_bytes), out_dir)?;
+    let meta_size = storage::write_meta(&meta, (&dict_groups, &dict_bytes), out_dir)?;
     let index_bytes = meta_size + postings_size + docs_size;
 
     Ok(ExternalStats {
