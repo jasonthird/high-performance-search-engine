@@ -14,6 +14,7 @@ def tk(s):
         if len(p)>1: o+=p
     return o
 F=((2,.25,8),(2,.25,1.5),(2,.25,3),(1,.75,95)); MS=dict(base="/work/models/CodeRankEmbed",a500="/work/out/a/s500",k1="/work/out/fs/m_k1/s1000",c2="/work/out/fs/m_c2/s1000"); A0=dict(base=.25,a500=.15,k1=.15,c2=.15)
+if len(sys.argv)>3: MS={}; A0={}; [(MS.__setitem__(n,p),A0.__setitem__(n,float(a))) for n,p,a in (x.split(":") for x in sys.argv[3:])] # name:path:alpha
 IN,OUT=sys.argv[1:3]; Q=json.load(open(IN)); by=defaultdict(list); [by[q["b"]].append(q) for q in Q]; X={}
 for b,qs in by.items():
     C=json.load(gzip.open(f"/work/data/pr/{b}.json.gz"))["chunks"]; ok=torch.tensor([x[0].rsplit(".",1)[-1].lower() in CODE and not TEST.search(x[0]) for x in C])

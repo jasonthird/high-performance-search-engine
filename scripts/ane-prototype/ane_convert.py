@@ -1,9 +1,15 @@
+"""Convert the encoder to a fixed-shape CoreML package.
+
+Usage: python ane_convert.py BATCH SEQ [MODEL]
+MODEL is a Hugging Face name or a checkpoint directory (default: CodeRankEmbed).
+"""
 import copy
 import sys, torch, numpy as np
 import coremltools as ct
 from transformers import AutoModel
 
 B, S = int(sys.argv[1]), int(sys.argv[2])
+MODEL = sys.argv[3] if len(sys.argv) > 3 else "nomic-ai/CodeRankEmbed"
 if B < 1 or S < 2:
     raise SystemExit("batch must be positive and sequence length at least 2")
 torch.manual_seed(0)
@@ -55,7 +61,7 @@ class Wrapper(torch.nn.Module):
         cls = h[:, 0, :]
         return torch.nn.functional.normalize(cls, dim=-1)
 
-model = AutoModel.from_pretrained("nomic-ai/CodeRankEmbed", trust_remote_code=True, safe_serialization=True)
+model = AutoModel.from_pretrained(MODEL, trust_remote_code=True, safe_serialization=True)
 model.eval()
 # Keep the reference model untouched so export rewrites are checked against
 # the actual FP32 model, including every encoder block.

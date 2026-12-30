@@ -2,24 +2,24 @@
 import sys,os,glob,json,random,time,math,threading,queue,shutil,collections,numpy as np,torch
 sys.path.insert(0,"/work/scripts"); from lib import *; sys.path.insert(0,"/work/scripts/fs"); from kw import kwq,STOP; import re
 import pickle
-OUT,INIT,TAG=sys.argv[1:4]; A=dict(kw=0.0,kd=0.0,kt=1.0,ce=1.0,steps=2000,bq=64,neg=7,lr=2e-5,temp=0.05,gen=0.34,kpr=20,distill=0.0,micro=16384,save=500,seed=0,wd=0.01,q64=0.6,cap=60); 
-for a in sys.argv[4:]: k,v=a.split("="); A[k]=type(A[k])(float(v))
+OUT,INIT,TAG=sys.argv[1:4]; A=dict(kw=0.0,kd=0.0,kt=1.0,ce=1.0,steps=2000,bq=64,neg=7,lr=2e-5,temp=0.05,gen=0.34,kpr=20,distill=0.0,micro=16384,save=500,seed=0,wd=0.01,q64=0.6,cap=60,ag=0.0,negdir="neg3"); 
+for a in sys.argv[4:]: k,v=a.split("="); A[k]=v if isinstance(A[k],str) else type(A[k])(float(v))
 print(A,flush=True); os.makedirs(OUT,exist_ok=True); BASE="/work/models/CodeRankEmbed"; tok,m=load(INIT); BAD={"textualize/rich","willmcgugan/rich","tiangolo/fastapi","fastapi/fastapi","encode/httpx","psf/requests","kennethreitz/requests"}; torch.manual_seed(A["seed"]); rng=random.Random(A["seed"])
 ID=[];OFF=[np.zeros(1,dtype=np.int64)];base=0;tb=0;PRS=[];GEN=collections.defaultdict(list); npr=nex=0
 VER={}; TG={}
 if os.path.exists("/work/out/fs/verified.jsonl"):
     for l in open("/work/out/fs/verified.jsonl"): x=json.loads(l); VER[x["id"]]=x["right"]; TG[x["id"]]=x["target"]
-for f in sorted(glob.glob("/work/data/neg3/*.json")):
+for f in sorted(glob.glob("/work/data/"+A["negdir"]+"/*.json")):
     J=json.load(open(f)); b=J["b"]; z=np.load(f"/work/data/neg/{b}.npz"); n=len(z["off"])-1; G=collections.defaultdict(list)
     for r in J["rows"]: G[r["id"].split("|")[0]].append(r)
     ex=[]
     for k,rs in G.items():
-        v=[];mk=set()
+        v=[];av=[];mk=set()
         for r in rs:
             if r["w"] in("kw","q") and TG.get(k,2)!=2: continue
-            bad=set(VER.get(k,[])) if r["w"] in("kw","q") else set(); ng=[x+base for x in r["neg"] if x not in bad]; mk|={x+base for x in r["mask"]}|{x+base for x in bad}
-            if len(ng)>=A["neg"]: v.append((r["text"],[p+base for p in r["pos"]],ng,{}))
-        if v: ex.append((v,mk,None))
+            bad=set(VER.get(k,[])) if r["w"] in("kw","q","agent") else set(); ng=[x+base for x in r["neg"] if x not in bad]; mk|={x+base for x in r["mask"]}|{x+base for x in bad}
+            if len(ng)>=A["neg"]: (av if r["w"]=="agent" else v).append((r["text"],[p+base for p in r["pos"]],ng,{}))
+        if v or av: ex.append((v,mk,None,av))
     PRS+=ex; npr+=bool(ex); ID.append(z["ids"]);OFF.append(z["off"][1:]+tb);tb+=int(z["off"][-1]);base+=n
 for f in sorted(glob.glob("/work/data/neg_gen/*.json")):
     g="/work/data/neg_gen2/"+os.path.basename(f)
@@ -48,8 +48,8 @@ def feed():
         b=[nxt("pr",PRS) for _ in range(A["bq"]-ng)]
         for _ in range(ng): k=r.choices(ks,[W[k] for k in ks])[0]; b.append(nxt(k,GEN[k]))
         q=[];P=[];N=[];al=[];T=[]
-        for v,ap,tx in b:
-            t,ps,neg,te=r.choice(v); neg=[x for x in neg if x in te] if te and sum(x in te for x in neg)>=A["neg"] else neg; P.append(r.choice(ps))
+        for v,ap,tx,*av in b:
+            t,ps,neg,te=r.choice(av[0] if av and av[0] and (not v or r.random()<A["ag"]) else v); neg=[x for x in neg if x in te] if te and sum(x in te for x in neg)>=A["neg"] else neg; P.append(r.choice(ps))
             if tx and r.random()<A["kw"]:
                 ex=[]
                 if r.random()<.35: ws=[x for x in re.findall(r"[a-z_]{4,}",tok.decode(doc(P[-1])[1:200].tolist())) if x not in STOP]; ex=r.sample(ws,min(len(ws),r.randint(1,3)))

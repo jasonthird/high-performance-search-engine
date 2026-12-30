@@ -66,6 +66,17 @@ uv run python ane_validate.py coderank_b1_s64.mlpackage --batch 1 --seq 64 --roo
 xcrun coremlcompiler compile coderank_b1_s64.mlpackage "$coreml_output_dir"
 ```
 
+For another checkpoint, pass its directory to both scripts and install the
+result in a subdirectory named after its GGUF file, without `.gguf`:
+
+```sh
+uv run python ane_convert.py 8 128 /path/to/checkpoint &&
+uv run python ane_validate.py coderank_b8_s128.mlpackage --batch 8 --seq 128 --root ../.. \
+  --reference /path/to/checkpoint &&
+mkdir -p "$coreml_output_dir/hips-embed-v1-f16" &&
+xcrun coremlcompiler compile coderank_b8_s128.mlpackage "$coreml_output_dir/hips-embed-v1-f16"
+```
+
 The conversion script emits `.mlpackage` files in the working directory;
 the compiler produces the `coderank_b{B}_s{S}.mlmodelc` directories that
 the Rust loader recognizes. Models can occupy substantial disk space:

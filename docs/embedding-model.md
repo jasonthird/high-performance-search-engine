@@ -163,6 +163,23 @@ slightly better at three times the price. Total cost about $22.
 Starting again from CodeRankEmbed with only the cleaned data was worse on the choosing repositories
 for keywords and pull requests with all files competing (-.019 to -.023), so the steps above all count.
 
+### A fourth round, not used
+
+2026-12-29. The 12,290 cleaned samples were rewritten as agent-style searches (`agent_queries.py`), given new hard
+wrong answers (`mine_agent.py`) and used for half of the pull request queries. 1,000 steps, learning rate 1e-5:
+
+| Model | Agent searches, first right (268) | Against hips-embed-v1 |
+| --- | ---: | --- |
+| hips-embed-v1 | .888 | |
+| Continued from hips-embed-v1 | .877 | -.011 [-.031, +.007] |
+| Continued from the first build | .888 | .000 [-.018, +.018] |
+
+On the 53 choosing repositories at alpha .15 the first is level with hips-embed-v1 everywhere. The second gains .005
+on natural questions with source files only [+.001, +.009] and loses on pull requests, -.010 [-.018, -.003] with all files.
+Neither replaces the model. hips-embed-v1 already put the right chunk first for 77% of the new training
+searches, so they taught it little. This used the agent searches for choosing, so the next model
+needs a new final test.
+
 On the 53 choosing repositories, all files, step 4 against the first round, both at alpha .10: keyword lists +.033,
 natural questions +.013, pull requests +.008, each measurable. Without the teacher the
 gain on pull requests was gone.
@@ -205,9 +222,11 @@ Decision, 2026-12-27: no reranker in hips. The small ones add too little on this
 - The engine expects `hips-embed-v1-f16.gguf` and its `.sha256` in a `models-v2` GitHub
   release. **That release does not exist yet**, so a fresh install cannot download the model
   until it is published. The file is in `hips-data/models/` (Git LFS, local only).
-- CoreML: compiled models hold weights, so they now live in `coreml/<GGUF name>/`. None is
-  compiled for this model yet, so macOS uses ggml. On an M3, 128 chunks of this repository
-  take 1.5 s with CoreML and 3.3 to 4.4 s with ggml, once warm.
+- CoreML: compiled models hold weights, so they now live in `coreml/<GGUF name>/`. The family for
+  this model was built on 2026-12-30 from the PyTorch checkpoint with `scripts/ane-prototype`; every shape,
+  batch-8/64 included, stays within cosine .9995 of the original weights. It is not published: each Mac builds
+  its own, or uses ggml. On an M3, 128 chunks of this repository take 1.6 s with CoreML and 5.2 s with ggml,
+  once warm. The first use of all shapes took about 30 s more.
 - The OSS-issues benchmark ran only in the Python copy, not through the engine.
 - Every index is embedded again once. The recipe check does that by itself.
 
@@ -219,7 +238,7 @@ of whole repositories), `compare.py` (choosing), `test.py` (final), `regress.py`
 `to_gguf.py`. Cleaning: `clean_export.py`, `clean_prompts.py`, `clean_run.py` (OpenRouter, key in
 `OPENROUTER_API_KEY`), `clean_apply.py`, `mine_clean.py`, `check_negatives.py`, `train_clean.py`;
 golden test: `golden_pool.py`; agent searches: `dedup.py`, `pickfresh.py`, `freshrank.py`,
-`agent_queries.py` (training searches in agent style, not used yet), `ticket_prompt.txt`, `search_prompt.txt`, `judge_prompt.txt`. The scripts keep the paths of the original run
+`agent_queries.py` and `mine_agent.py` (training searches in agent style), `ticket_prompt.txt`, `search_prompt.txt`, `judge_prompt.txt`. The scripts keep the paths of the original run
 (`/work/scripts/fs`).
 
 Training data, test questions and golden grades are not in this repository. They live in a

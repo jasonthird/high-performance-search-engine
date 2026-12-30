@@ -20,15 +20,17 @@ def main():
     parser.add_argument("--batch", type=int, required=True)
     parser.add_argument("--seq", type=int, required=True)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--reference", default="nomic-ai/CodeRankEmbed",
+                        help="FP32 weights to compare with: a Hugging Face name or a checkpoint directory")
     parser.add_argument("--compute-units", choices=["CPU_AND_NE", "CPU_ONLY", "CPU_AND_GPU", "ALL"], default="CPU_AND_NE")
     args = parser.parse_args()
     if args.batch < 1 or args.seq < 2:
         parser.error("batch must be positive and seq must be at least 2")
 
     torch.set_num_threads(4)
-    tokenizer = AutoTokenizer.from_pretrained("nomic-ai/CodeRankEmbed")
+    tokenizer = AutoTokenizer.from_pretrained(args.reference)
     reference = AutoModel.from_pretrained(
-        "nomic-ai/CodeRankEmbed", trust_remote_code=True, safe_serialization=True
+        args.reference, trust_remote_code=True, safe_serialization=True
     ).eval()
     cls = ct.models.CompiledMLModel if args.model.suffix == ".mlmodelc" else ct.models.MLModel
     start = time.perf_counter()
