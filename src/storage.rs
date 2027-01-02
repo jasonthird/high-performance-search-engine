@@ -613,12 +613,16 @@ impl DiskIndex {
         }
         let g = lo - 1;
 
-        // Walk the group, reconstructing terms from (lcp, suffix) pairs.
+        // Walk the group, comparing against the target without heap-allocating
+        // each intermediate term. `front_code_dict` caps `lcp` at 255, so a
+        // 255-byte stack buffer holds every byte a later entry can inherit.
         let head = self.group_head(dict, groups, g);
         if head == target {
             return Some(g * DICT_GROUP);
         }
-        let mut current: Vec<u8> = head.to_vec();
+        let mut prefix_buf = [0u8; 255];
+        let head_prefix = head.len().min(255);
+        prefix_buf[..head_prefix].copy_from_slice(&head[..head_prefix]);
         let mut pos = groups[g] as usize + 2 + head.len();
         let end = groups[g + 1] as usize;
         let mut idx = 0usize;
@@ -628,12 +632,25 @@ impl DiskIndex {
             let suffix_len = u16::from_le_bytes([dict[pos + 1], dict[pos + 2]]) as usize;
             let suffix = &dict[pos + 3..pos + 3 + suffix_len];
             pos += 3 + suffix_len;
-            current.truncate(lcp);
-            current.extend_from_slice(suffix);
-            match current.as_slice().cmp(target) {
+
+            let ord = if target.len() < lcp {
+                prefix_buf[..target.len()]
+                    .cmp(target)
+                    .then(std::cmp::Ordering::Greater)
+            } else {
+                prefix_buf[..lcp]
+                    .cmp(&target[..lcp])
+                    .then_with(|| suffix.cmp(&target[lcp..]))
+            };
+            match ord {
                 std::cmp::Ordering::Equal => return Some(g * DICT_GROUP + idx),
                 std::cmp::Ordering::Greater => return None,
-                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Less => {
+                    if lcp < 255 {
+                        let copy_len = suffix_len.min(255 - lcp);
+                        prefix_buf[lcp..lcp + copy_len].copy_from_slice(&suffix[..copy_len]);
+                    }
+                }
             }
         }
         None
@@ -763,35 +780,28 @@ impl DiskIndex {
         &self.docs[offsets[doc_id as usize] as usize..offsets[doc_id as usize + 1] as usize]
     }
 
-    /// Document frequency of a term in this index alone (0 if absent).
-    pub fn term_df(&self, term: &str) -> u32 {
-        self.dict_lookup(term)
-            .map(|rank| {
-                let slot = self.u32s(S_NAME_TO_SLOT)[rank] as usize;
-                self.u32s(S_TERM_DFS)[slot]
-            })
-            .unwrap_or(0)
-    }
-
-    /// Like [`SearchableIndex::term_postings`] but scored under
-    /// caller-supplied statistics (a segment serving global stats).
-    pub fn term_postings_with(
-        &self,
-        term: &str,
-        idf: f32,
-        avg_doc_len: f32,
-    ) -> Option<TermPostings<'_>> {
+    /// Resolve `(slot, df)` for `term` in a single dictionary lookup.
+    #[inline]
+    pub(crate) fn term_slot_df(&self, term: &str) -> Option<(usize, u32)> {
         let rank = self.dict_lookup(term)?;
         let slot = self.u32s(S_NAME_TO_SLOT)[rank] as usize;
-        let df = self.u32s(S_TERM_DFS)[slot] as usize;
-        if df == 0 {
-            return None;
-        }
+        let df = self.u32s(S_TERM_DFS)[slot];
+        (df > 0).then_some((slot, df))
+    }
+
+    #[inline]
+    pub(crate) fn slot_postings(
+        &self,
+        slot: usize,
+        df: usize,
+        idf: f32,
+        avg_doc_len: f32,
+    ) -> TermPostings<'_> {
         let region_offsets = self.u64s(S_REGION_OFFSETS);
         let block_rows = self.u32s(S_BLOCK_ROWS);
         let region = region_offsets[slot] as usize..region_offsets[slot + 1] as usize;
         let rows = block_rows[slot] as usize..block_rows[slot + 1] as usize;
-        Some(TermPostings {
+        TermPostings {
             impacts: self.code_mode,
             idf,
             avg_doc_len,
@@ -806,7 +816,24 @@ impl DiskIndex {
                 bytes: &self.postings[region],
                 block_offsets: &self.u32s(S_BLOCK_BYTE_OFFSETS)[rows],
             },
-        })
+        }
+    }
+
+    /// Document frequency of a term in this index alone (0 if absent).
+    pub fn term_df(&self, term: &str) -> u32 {
+        self.term_slot_df(term).map(|(_, df)| df).unwrap_or(0)
+    }
+
+    /// Like [`SearchableIndex::term_postings`] but scored under
+    /// caller-supplied statistics (a segment serving global stats).
+    pub fn term_postings_with(
+        &self,
+        term: &str,
+        idf: f32,
+        avg_doc_len: f32,
+    ) -> Option<TermPostings<'_>> {
+        let (slot, df) = self.term_slot_df(term)?;
+        Some(self.slot_postings(slot, df as usize, idf, avg_doc_len))
     }
 }
 
@@ -831,6 +858,7 @@ impl SearchableIndex for DiskIndex {
         self.code_mode
     }
 
+    #[inline(always)]
     fn doc_len(&self, doc_id: u32) -> u32 {
         self.u32s(S_DOC_LENS)[doc_id as usize]
     }
@@ -854,15 +882,13 @@ impl SearchableIndex for DiskIndex {
     }
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
-        let df = self.term_df(term);
-        if df == 0 {
-            return None;
-        }
-        self.term_postings_with(
-            term,
+        let (slot, df) = self.term_slot_df(term)?;
+        Some(self.slot_postings(
+            slot,
+            df as usize,
             bm25::idf(self.num_docs, df as usize),
             self.avg_doc_len,
-        )
+        ))
     }
 }
 
@@ -938,5 +964,44 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn long_shared_prefix_terms_round_trip_beyond_255_bytes() {
+        let p100 = "a".repeat(100);
+        let p255 = "b".repeat(255);
+        let p280 = "c".repeat(280);
+        let mut terms: Vec<String> = Vec::new();
+        for i in 0..8 {
+            terms.push(format!("{p100}_mid_{i:02}_{}", "x".repeat(210)));
+        }
+        for i in 0..8 {
+            terms.push(format!("{p255}_eq_{i:02}_{}", "y".repeat(60)));
+        }
+        for i in 0..8 {
+            terms.push(format!("{p280}_gt_{i:02}_{}", "z".repeat(40)));
+        }
+        let body = terms.join(" ");
+        let docs = vec![InputDoc {
+            id: "long-prefixes".into(),
+            title: String::new(),
+            body,
+        }];
+        let index = crate::indexer::build_index_weighted_ex(
+            &docs,
+            false,
+            1,
+            DEFAULT_BLOCK_SIZE,
+            ReorderStrategy::None,
+            true,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        save_index(&index, dir.path()).unwrap();
+        let loaded = load_index(dir.path()).unwrap();
+        for t in &terms {
+            assert_eq!(loaded.term_df(t), 1, "missing long term len={}", t.len());
+        }
+        assert_eq!(loaded.term_df(&format!("{p255}z")), 0);
+        assert_eq!(loaded.term_df(&format!("{p280}_gt_99")), 0);
     }
 }

@@ -225,11 +225,11 @@ cargo run --release -- repl --index ./index --top-k 10
   posting lists sorted by `doc_id` (each posting is `{doc_id: u32, tf: u32}`),
   document metadata and lengths, and per-block metadata for skipping.
 - **Searches** with BM25 (`k1 = 1.2`, `b = 0.75`) using exact top-k dynamic
-  pruning: Block-Max WAND for short queries, MaxScore (Turtle & Flood 1995)
-  for queries of 5+ unique terms, where WAND's pivot prefix rarely clears
-  the threshold. Both lexical evaluators are exact; a naive BM25 scorer
-  exists only in tests as their oracle. Optional hybrid/vector retrieval
-  scores documents differently (see [one vector](docs/one-vector.md)).
+  pruning: Block-Max WAND for short queries, Block-Max MaxScore (Turtle &
+  Flood 1995 + per-block impact bounds) for queries of 5+ unique terms, where
+  WAND's pivot prefix rarely clears the threshold. Both lexical evaluators are
+  exact; a naive BM25 scorer exists only in tests as their oracle. Optional
+  hybrid/vector retrieval scores documents differently (see [one vector](docs/one-vector.md)).
 - **Serves** concurrent queries over HTTP from a read-only, `Arc`-shared index.
 
 ### "Sublinear" in the practical retrieval sense

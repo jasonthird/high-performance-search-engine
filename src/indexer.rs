@@ -8,7 +8,7 @@
 //!    build per-block metadata.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::RwLock;
@@ -234,11 +234,55 @@ pub fn parse_jsonl(text: &str) -> anyhow::Result<Vec<InputDoc>> {
 /// busy, small enough that raw text never accumulates.
 const INDEX_CHUNK_SIZE: usize = 8192;
 
+/// Fast non-cryptographic FNV-1a hasher for the internal term interner and
+/// graph bisection local ID maps (never exposed to untrusted hash-DoS inputs).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FnvBuildHasher;
+
+pub(crate) struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write(&i.to_ne_bytes());
+    }
+}
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FnvHasher::default()
+    }
+}
+
 /// Concurrent string interner: term -> dense u32 id. Sharded so parallel
 /// tokenizers rarely contend; hits (the overwhelming majority once the
 /// vocabulary is warm) take only a shard read-lock and never allocate.
 pub(crate) struct Interner {
-    shards: Vec<RwLock<HashMap<Box<str>, u32>>>,
+    shards: Vec<RwLock<HashMap<Box<str>, u32, FnvBuildHasher>>>,
     next_id: AtomicU32,
 }
 
@@ -248,15 +292,16 @@ impl Interner {
     pub(crate) fn new() -> Self {
         Self {
             shards: (0..INTERNER_SHARDS)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(HashMap::with_hasher(FnvBuildHasher)))
                 .collect(),
             next_id: AtomicU32::new(0),
         }
     }
 
+    #[inline]
     fn shard_of(term: &str) -> usize {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        term.hash(&mut hasher);
+        let mut hasher = FnvHasher::default();
+        hasher.write(term.as_bytes());
         (hasher.finish() as usize) % INTERNER_SHARDS
     }
 

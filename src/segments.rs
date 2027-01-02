@@ -96,8 +96,8 @@ struct SegmentView<'a> {
     segment: &'a Segment,
     num_docs_global: usize,
     avg_doc_len_global: f32,
-    /// Global idf per query term (df summed across segments).
-    idfs: &'a HashMap<String, f32>,
+    /// Pre-resolved `(slot, df, global_idf)` per query term for this segment.
+    resolved: &'a HashMap<&'a str, (usize, usize, f32)>,
     remove_stopwords: bool,
     /// Query scope bitmap (see [`crate::scope`]); `None` means every live
     /// document is eligible.
@@ -148,8 +148,12 @@ impl SearchableIndex for SegmentView<'_> {
     }
 
     fn term_postings(&self, term: &str) -> Option<TermPostings<'_>> {
-        let &idf = self.idfs.get(term)?;
-        self.segment.index.term_postings_with(term, idf, self.avg_doc_len_global)
+        let &(slot, df, idf) = self.resolved.get(term)?;
+        Some(
+            self.segment
+                .index
+                .slot_postings(slot, df, idf, self.avg_doc_len_global),
+        )
     }
 }
 
@@ -424,47 +428,60 @@ impl SegmentedIndex {
         let remove_stopwords = self.manifest.remove_stopwords;
         let tokenizer = Tokenizer::with_flags(remove_stopwords, self.manifest.code_mode);
         let mut terms: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         tokenizer.for_each_token(query, |t| {
-            if seen.insert(t.to_owned()) {
+            if !terms.iter().any(|existing| existing == t) {
                 terms.push(t.to_owned());
             }
         });
 
         let (num_docs_global, avg_doc_len_global) = self.global_stats();
-        let mut idfs: HashMap<String, f32> = HashMap::new();
-        for term in &terms {
-            let df: u64 = self
-                .segments
-                .iter()
-                .map(|s| s.index.term_df(term) as u64)
-                .sum();
-            if df > 0 {
-                idfs.insert(term.clone(), bm25::idf(num_docs_global, df as usize));
+        let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let mut seg_resolved: Vec<HashMap<&str, (usize, usize, f32)>> =
+            vec![HashMap::with_capacity(term_refs.len()); self.segments.len()];
+        for &term in &term_refs {
+            let mut df_global = 0u64;
+            let mut per_seg: Vec<(usize, usize, u32)> = Vec::new();
+            for (si, seg) in self.segments.iter().enumerate() {
+                if let Some((slot, df)) = seg.index.term_slot_df(term) {
+                    df_global += df as u64;
+                    per_seg.push((si, slot, df));
+                }
+            }
+            if df_global > 0 {
+                let idf = bm25::idf(num_docs_global, df_global as usize);
+                for (si, slot, df) in per_seg {
+                    seg_resolved[si].insert(term, (slot, df as usize, idf));
+                }
             }
         }
 
-        let per_segment: Vec<(usize, Vec<crate::block_max_wand::SearchHit>, SearchStats)> = self
-            .segments
-            .par_iter()
-            .enumerate()
-            .map(|(si, segment)| {
-                let view = SegmentView {
-                    segment,
-                    num_docs_global,
-                    avg_doc_len_global,
-                    idfs: &idfs,
-                    remove_stopwords,
-                    allowed: scope.map(|s| s.segment_bits(si)),
-                };
-                let (hits, stats) = if terms.len() >= MAXSCORE_MIN_TERMS {
-                    maxscore::search(&view, &terms, k)
-                } else {
-                    block_max_wand::search(&view, &terms, k)
-                };
-                (si, hits, stats)
-            })
-            .collect();
+        let eval_segment = |si: usize, segment: &Segment| {
+            let view = SegmentView {
+                segment,
+                num_docs_global,
+                avg_doc_len_global,
+                resolved: &seg_resolved[si],
+                remove_stopwords,
+                allowed: scope.map(|s| s.segment_bits(si)),
+            };
+            let (hits, stats) = if term_refs.len() >= MAXSCORE_MIN_TERMS {
+                maxscore::search_unique(&view, &term_refs, k)
+            } else {
+                block_max_wand::search_unique(&view, &term_refs, k)
+            };
+            (si, hits, stats)
+        };
+
+        let per_segment: Vec<(usize, Vec<crate::block_max_wand::SearchHit>, SearchStats)> =
+            if self.segments.len() == 1 {
+                vec![eval_segment(0, &self.segments[0])]
+            } else {
+                self.segments
+                    .par_iter()
+                    .enumerate()
+                    .map(|(si, segment)| eval_segment(si, segment))
+                    .collect()
+            };
 
         let mut stats = SearchStats {
             num_docs_total: num_docs_global,

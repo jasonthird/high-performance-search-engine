@@ -115,7 +115,7 @@ pub enum BlockSource<'a> {
     },
 }
 
-impl TermPostings<'_> {
+impl<'a> TermPostings<'a> {
     pub fn num_blocks(&self) -> usize {
         self.block_max_doc_ids.len()
     }
@@ -175,12 +175,15 @@ impl TermPostings<'_> {
         ((i + 1) * self.block_size).min(self.df)
     }
 
-    /// Materialize the doc_ids of one block into `out`. For the compressed
-    /// source this is the only place doc_ids are ever decoded — blocks that
-    /// Block-Max WAND skips are never touched (and with mmap, never read
-    /// from disk). Term frequencies are *not* decoded here; fetch them with
-    /// [`Self::tf_at`] only for postings that actually get scored.
-    pub fn decode_docs(&self, block_idx: usize, out: &mut Vec<u32>) {
+    /// Decode block doc_ids and return cached TF stream parameters for
+    /// `Compressed` blocks so `Cursor::current_tf` avoids re-reading the 8-byte
+    /// block header.
+    #[inline]
+    pub(crate) fn decode_docs_cached(
+        &self,
+        block_idx: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<(&'a [u8], usize, u8)> {
         match &self.source {
             BlockSource::Memory(postings) => {
                 out.clear();
@@ -189,14 +192,75 @@ impl TermPostings<'_> {
                         .iter()
                         .map(|p| p.doc_id),
                 );
+                None
             }
             BlockSource::Compressed {
                 bytes,
                 block_offsets,
             } => {
                 let offset = block_offsets[block_idx] as usize;
-                crate::compress::decode_block_docs(&bytes[offset..], out);
+                let block_bytes = &bytes[offset..];
+                let header = crate::compress::decode_block_docs_with_header(block_bytes, out);
+                let tf_bit_base = (header.count - 1) * header.doc_bits as usize;
+                Some((&block_bytes[8..], tf_bit_base, header.tf_bits))
             }
+        }
+    }
+
+    /// Materialize the doc_ids of one block into `out`. For the compressed
+    /// source this is the only place doc_ids are ever decoded — blocks that
+    /// Block-Max WAND skips are never touched (and with mmap, never read
+    /// from disk). Term frequencies are *not* decoded here; fetch them with
+    /// [`Self::tf_at`] only for postings that actually get scored.
+    pub fn decode_docs(&self, block_idx: usize, out: &mut Vec<u32>) {
+        let _ = self.decode_docs_cached(block_idx, out);
+    }
+
+    /// Look up term frequencies for a slice of `(doc_id, orig_idx)` pairs sorted
+    /// ascending by `doc_id`. Decodes only blocks that contain a target `doc_id`,
+    /// decoding each touched block at most once, and writes `tf` into
+    /// `out_tfs[orig_idx]` (leaving non-matches untouched).
+    pub fn lookup_tfs_sorted(
+        &self,
+        sorted_docs: &[(u32, usize)],
+        out_tfs: &mut [u32],
+        scratch_docs: &mut Vec<u32>,
+    ) {
+        let n_blocks = self.num_blocks();
+        if n_blocks == 0 || sorted_docs.is_empty() {
+            return;
+        }
+        let mut bi = 0usize;
+        let mut i = 0usize;
+        while i < sorted_docs.len() && bi < n_blocks {
+            let doc = sorted_docs[i].0;
+            if doc > self.block_max_doc_ids[bi] {
+                let rest = &self.block_max_doc_ids[bi..];
+                bi += rest.partition_point(|&m| m < doc);
+                if bi >= n_blocks {
+                    break;
+                }
+            }
+            let block_max = self.block_max_doc_ids[bi];
+            let tf_cache = self.decode_docs_cached(bi, scratch_docs);
+            let mut pos = 0usize;
+            while i < sorted_docs.len() && sorted_docs[i].0 <= block_max {
+                let target = sorted_docs[i].0;
+                if pos < scratch_docs.len() {
+                    let rel = scratch_docs[pos..].partition_point(|&d| d < target);
+                    pos += rel;
+                    if pos < scratch_docs.len() && scratch_docs[pos] == target {
+                        let tf = if let Some((payload, tf_bit_base, tf_bits)) = tf_cache {
+                            crate::compress::block_tf_fast(payload, tf_bit_base, tf_bits, pos)
+                        } else {
+                            self.tf_at(bi, pos)
+                        };
+                        out_tfs[sorted_docs[i].1] = tf;
+                    }
+                }
+                i += 1;
+            }
+            bi += 1;
         }
     }
 

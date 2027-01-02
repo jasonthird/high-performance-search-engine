@@ -64,14 +64,6 @@ fn cost(deg: u32, n: usize) -> f32 {
     deg as f32 * (n as f32 / (deg as f32 + 1.0)).log2()
 }
 
-/// Gain (cost reduction) of moving one document containing term `t` from a
-/// partition where `t` has degree `from_deg` to one where it has `to_deg`.
-fn move_gain(from_deg: u32, to_deg: u32, n_from: usize, n_to: usize) -> f32 {
-    cost(from_deg, n_from) + cost(to_deg, n_to)
-        - cost(from_deg - 1, n_from)
-        - cost(to_deg + 1, n_to)
-}
-
 pub(crate) fn bisect(order: &mut [u32], doc_terms: &[Vec<u32>], depth: usize) {
     let n = order.len();
     if n <= BP_MIN_PARTITION || depth >= BP_MAX_DEPTH {
@@ -79,55 +71,74 @@ pub(crate) fn bisect(order: &mut [u32], doc_terms: &[Vec<u32>], depth: usize) {
     }
     let mid = n / 2;
 
-    // Remap this partition's terms to a dense local id space so degree
-    // counters are plain vectors.
-    let mut local_ids = std::collections::HashMap::new();
-    let local_docs: Vec<Vec<u32>> = order
+    // Remap this partition's terms to a dense local id space in flat CSR
+    // arrays so degree counting and parallel gain evaluation stay contiguous
+    // without per-document Vec allocations.
+    let mut local_ids =
+        std::collections::HashMap::with_hasher(crate::indexer::FnvBuildHasher);
+    let mut local_offsets = Vec::with_capacity(n + 1);
+    let total_edges: usize = order
         .iter()
-        .map(|&doc| {
-            doc_terms[doc as usize]
-                .iter()
-                .map(|&t| {
-                    let next_id = local_ids.len() as u32;
-                    *local_ids.entry(t).or_insert(next_id)
-                })
-                .collect()
-        })
-        .collect();
+        .map(|&doc| doc_terms[doc as usize].len())
+        .sum();
+    let mut local_terms = Vec::with_capacity(total_edges);
+    local_offsets.push(0);
+    for &doc in order.iter() {
+        for &t in &doc_terms[doc as usize] {
+            let next_id = local_ids.len() as u32;
+            let lid = *local_ids.entry(t).or_insert(next_id);
+            local_terms.push(lid);
+        }
+        local_offsets.push(local_terms.len());
+    }
     let num_local_terms = local_ids.len();
     drop(local_ids);
 
     // side[i]: false = left half, true = right half (i indexes `order`).
     let mut side: Vec<bool> = (0..n).map(|i| i >= mid).collect();
     let (n_left, n_right) = (mid, n - mid);
+    // Precompute cost(deg, n_side) tables once per bisection level so the
+    // parallel inner loop performs 4 array lookups instead of 4 log2() calls
+    // per document-term edge.
+    let cost_left: Vec<f32> = (0..=n_left + 1)
+        .map(|d| cost(d as u32, n_left))
+        .collect();
+    let cost_right: Vec<f32> = (0..=n_right + 1)
+        .map(|d| cost(d as u32, n_right))
+        .collect();
+    let mut deg_left = vec![0u32; num_local_terms];
+    let mut deg_right = vec![0u32; num_local_terms];
 
     for _ in 0..BP_MAX_ITERS {
         // Term degrees per side.
-        let mut deg_left = vec![0u32; num_local_terms];
-        let mut deg_right = vec![0u32; num_local_terms];
-        for (i, terms) in local_docs.iter().enumerate() {
+        deg_left.fill(0);
+        deg_right.fill(0);
+        for i in 0..n {
             let deg = if side[i] {
                 &mut deg_right
             } else {
                 &mut deg_left
             };
-            for &t in terms {
+            for &t in &local_terms[local_offsets[i]..local_offsets[i + 1]] {
                 deg[t as usize] += 1;
             }
         }
 
         // Move gain for every document, computed in parallel.
-        let gains: Vec<f32> = local_docs
-            .par_iter()
-            .enumerate()
-            .map(|(i, terms)| {
-                let mut gain = 0.0;
-                for &t in terms {
-                    let (dl, dr) = (deg_left[t as usize], deg_right[t as usize]);
-                    gain += if side[i] {
-                        move_gain(dr, dl, n_right, n_left)
+        let gains: Vec<f32> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let is_right = side[i];
+                let mut gain = 0.0f32;
+                for &t in &local_terms[local_offsets[i]..local_offsets[i + 1]] {
+                    let dl = deg_left[t as usize] as usize;
+                    let dr = deg_right[t as usize] as usize;
+                    gain += if is_right {
+                        (cost_right[dr] + cost_left[dl])
+                            - (cost_right[dr - 1] + cost_left[dl + 1])
                     } else {
-                        move_gain(dl, dr, n_left, n_right)
+                        (cost_left[dl] + cost_right[dr])
+                            - (cost_left[dl - 1] + cost_right[dr + 1])
                     };
                 }
                 gain

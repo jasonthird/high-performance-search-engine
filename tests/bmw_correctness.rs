@@ -343,3 +343,88 @@ fn maxscore_matches_naive_on_long_queries() {
         }
     }
 }
+
+#[test]
+fn block_max_maxscore_skips_blocks_and_matches_bmw_on_disk_and_bm25f() {
+    use high_performance_search_engine::{
+        indexer::SearchableIndex,
+        segments::{SegmentedIndex, SegmentedWriter},
+        storage,
+    };
+
+    // 1. Multi-block disk index where Block-Max MaxScore jumps isolated
+    // essential blocks and skips non-essential blocks via shallow_block_for.
+    let mut docs = Vec::with_capacity(4000);
+    for i in 0..4000 {
+        let mut body = String::from("common1 common2 common3 common4 ");
+        if i % 80 == 0 {
+            body.push_str("ess_rare ");
+        }
+        if i < 200 {
+            body.push_str("ess_rare ess_rare common1 common2 common3 common4 ");
+        }
+        body.push_str(&"filler ".repeat(10 + (i % 15)));
+        docs.push(InputDoc {
+            id: format!("doc-{i}"),
+            title: String::new(),
+            body,
+        });
+    }
+    let index = build_index(&docs, true, 32, ReorderStrategy::None);
+    let dir = tempfile::tempdir().unwrap();
+    storage::save_index(&index, dir.path()).unwrap();
+    let disk = storage::load_index(dir.path()).unwrap();
+    let q = terms(&["common1", "common2", "common3", "common4", "ess_rare"]);
+    for k in [1usize, 5, 10, 50, 200] {
+        let (ms, stats) = maxscore::search(&disk, &q, k);
+        let (bmw, _) = block_max_wand::search(&disk, &q, k);
+        let bmw_pairs: Vec<(u32, f32)> = bmw.iter().map(|h| (h.doc_id, h.score)).collect();
+        assert_top_k_equivalent(&ms, &bmw_pairs, &format!("disk k={k}"));
+        if k <= 10 {
+            assert!(
+                stats.num_blocks_skipped > 0 || stats.num_docs_scored < disk.num_docs(),
+                "expected skipping at k={k}, got {stats:?}"
+            );
+        }
+    }
+
+    // 2. 4-field BM25F segmented code index with tombstones & DocScope filter.
+    let seg_dir = tempfile::tempdir().unwrap();
+    let mut writer = SegmentedWriter::open_or_create_ex(seg_dir.path(), true, 3, true).unwrap();
+    let code_docs: Vec<InputDoc> = (0..600)
+        .map(|i| InputDoc {
+            id: if i % 2 == 0 {
+                format!("src/mod_{i}.rs:1-10")
+            } else {
+                format!("tests/test_{i}.rs:1-10")
+            },
+            title: format!("src/mod_{i}.rs::Engine::search_index_{}", i % 11),
+            body: format!(
+                "fn search_index token_parser block_max wand_cursor maxscore_probe {}",
+                if i % 17 == 0 {
+                    "rare_dispatch rare_dispatch"
+                } else {
+                    "common_helper"
+                }
+            ),
+        })
+        .collect();
+    writer.add_documents(&code_docs[..300]).unwrap();
+    writer.add_documents(&code_docs[300..]).unwrap();
+    writer.delete_document("src/mod_0.rs:1-10").unwrap();
+    let seg = SegmentedIndex::open(seg_dir.path()).unwrap();
+    let path_index = seg.path_index();
+    let scope = path_index.scope(&|p| p.starts_with("src/"), &|_| &[]);
+    for k in [1usize, 5, 10, 50] {
+        let (scoped, _) = seg.search_hits_raw_scoped(
+            "search_index token_parser block_max wand_cursor rare_dispatch",
+            k,
+            Some(&scope),
+        );
+        assert!(scoped.iter().all(|&(si, id, _)| {
+            let summary = seg.doc_summary_in(si, id);
+            summary.id.starts_with("src/") && summary.id != "src/mod_0.rs:1-10"
+        }));
+        assert!(!scoped.is_empty());
+    }
+}

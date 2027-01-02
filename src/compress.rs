@@ -114,16 +114,18 @@ impl<'a> BitReader<'a> {
     }
 }
 
-const HEADER_BYTES: usize = 8;
+pub(crate) const HEADER_BYTES: usize = 8;
 
-struct BlockHeader {
-    count: usize,
-    doc_bits: u8,
-    tf_bits: u8,
-    first_doc_id: u32,
+#[derive(Clone, Copy)]
+pub(crate) struct BlockHeader {
+    pub count: usize,
+    pub doc_bits: u8,
+    pub tf_bits: u8,
+    pub first_doc_id: u32,
 }
 
-fn read_header(bytes: &[u8]) -> BlockHeader {
+#[inline(always)]
+pub(crate) fn read_header(bytes: &[u8]) -> BlockHeader {
     BlockHeader {
         count: u16::from_le_bytes([bytes[0], bytes[1]]) as usize,
         doc_bits: bytes[2],
@@ -163,26 +165,26 @@ pub fn encode_block(postings: &[Posting], out: &mut Vec<u8>) {
     writer.finish();
 }
 
-/// Decode only the doc_ids of a block into `out`. This is the hot path:
-/// Block-Max WAND needs doc_ids to align cursors, but term frequencies only
-/// for the small fraction of postings it actually scores — those are fetched
-/// individually with [`block_tf`].
-pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
+/// Decode only the doc_ids of a block into `out`, returning the parsed header
+/// so callers (`Cursor`) can cache `(tf_bits, tf_bit_base)` without re-reading
+/// the 8-byte block header on subsequent `tf` lookups.
+#[inline]
+pub(crate) fn decode_block_docs_with_header(bytes: &[u8], out: &mut Vec<u32>) -> BlockHeader {
     let header = read_header(bytes);
-    out.clear();
-    out.reserve(header.count);
+    out.resize(header.count, 0);
+    let dst = out.as_mut_slice();
     let mut doc_id = header.first_doc_id;
-    out.push(doc_id);
+    dst[0] = doc_id;
 
     // Dense block: every gap is exactly 1, the payload is empty. This is
     // the common case for very frequent terms — precisely the ones whose
     // long posting lists dominate decode time.
     if header.doc_bits == 0 {
-        for _ in 1..header.count {
+        for slot in &mut dst[1..header.count] {
             doc_id += 1;
-            out.push(doc_id);
+            *slot = doc_id;
         }
-        return;
+        return header;
     }
 
     let payload = &bytes[HEADER_BYTES..];
@@ -194,8 +196,8 @@ pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
     // Wide zone: one unaligned 64-bit load yields every gap whose bits fit
     // in the window regardless of starting alignment (shift <= 7, so
     // (64 - 7) / db values per load — 2 for rare terms, dozens for dense
-    // ones). std::simd is still nightly; this is the stable equivalent for
-    // an LSB bit-stream, and it is load-bound no more.
+    // ones). Writing into pre-sized `dst` removes per-element Vec capacity
+    // branches from the inner bit-unpacking loop.
     let per_load = ((u64::BITS as usize - 7) / db).max(1);
     while i + per_load <= n {
         let byte = bit_pos >> 3;
@@ -204,9 +206,9 @@ pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
         };
         let word = u64::from_le_bytes(window.try_into().expect("slice of length 8"));
         let mut shift = bit_pos & 7;
-        for _ in 0..per_load {
+        for slot in &mut dst[i + 1..i + 1 + per_load] {
             doc_id += (((word >> shift) as u32) & mask) + 1;
-            out.push(doc_id);
+            *slot = doc_id;
             shift += db;
         }
         bit_pos += per_load * db;
@@ -220,7 +222,7 @@ pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
         };
         let word = u64::from_le_bytes(window.try_into().expect("slice of length 8"));
         doc_id += (((word >> (bit_pos & 7)) as u32) & mask) + 1;
-        out.push(doc_id);
+        dst[i + 1] = doc_id;
         bit_pos += db;
         i += 1;
     }
@@ -228,10 +230,30 @@ pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
     while i < n {
         let word = read_word(payload, bit_pos >> 3);
         doc_id += (((word >> (bit_pos & 7)) as u32) & mask) + 1;
-        out.push(doc_id);
+        dst[i + 1] = doc_id;
         bit_pos += db;
         i += 1;
     }
+    header
+}
+
+/// Decode only the doc_ids of a block into `out`. This is the hot path:
+/// Block-Max WAND needs doc_ids to align cursors, but term frequencies only
+/// for the small fraction of postings it actually scores — those are fetched
+/// individually with [`block_tf`].
+pub fn decode_block_docs(bytes: &[u8], out: &mut Vec<u32>) {
+    let _ = decode_block_docs_with_header(bytes, out);
+}
+
+/// Fast O(1) read of the `idx`-th term frequency using cached header offsets
+/// (`tf_bit_base = (count - 1) * doc_bits`).
+#[inline(always)]
+pub(crate) fn block_tf_fast(payload: &[u8], tf_bit_base: usize, tf_bits: u8, idx: usize) -> u32 {
+    if tf_bits == 0 {
+        return 1;
+    }
+    let bit_pos = tf_bit_base + idx * tf_bits as usize;
+    BitReader::at(payload, bit_pos).read(tf_bits) + 1
 }
 
 /// Random-access read of the `idx`-th term frequency in a block. Possible in

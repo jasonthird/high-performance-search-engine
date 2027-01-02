@@ -42,12 +42,13 @@ pub struct SearchOutcome {
 /// Duplicate query terms would otherwise double-count BM25 contributions.
 pub fn query_terms<I: SearchableIndex + ?Sized>(index: &I, query: &str) -> Vec<String> {
     let tokenizer = Tokenizer::with_flags(index.remove_stopwords(), index.code_mode());
-    let mut seen = std::collections::HashSet::new();
-    tokenizer
-        .tokenize(query)
-        .into_iter()
-        .filter(|t| seen.insert(t.clone()))
-        .collect()
+    let mut out = Vec::new();
+    tokenizer.for_each_token(query, |t| {
+        if !out.iter().any(|existing: &String| existing == t) {
+            out.push(t.to_owned());
+        }
+    });
+    out
 }
 
 /// The underlying index layout: a single immutable index or a segmented
@@ -446,11 +447,12 @@ pub fn search_hits<I: SearchableIndex + ?Sized>(
     k: usize,
 ) -> (Vec<crate::block_max_wand::SearchHit>, SearchStats, f64) {
     let terms = query_terms(index, query);
+    let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
     let start = Instant::now();
-    let (hits, stats) = if terms.len() >= MAXSCORE_MIN_TERMS {
-        maxscore::search(index, &terms, k)
+    let (hits, stats) = if term_refs.len() >= MAXSCORE_MIN_TERMS {
+        maxscore::search_unique(index, &term_refs, k)
     } else {
-        block_max_wand::search(index, &terms, k)
+        block_max_wand::search_unique(index, &term_refs, k)
     };
     let took_ms = start.elapsed().as_secs_f64() * 1000.0;
     (hits, stats, took_ms)

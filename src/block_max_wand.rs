@@ -161,12 +161,18 @@ pub(crate) struct Cursor<'a> {
     /// Index of the block containing `pos` (kept loosely in sync; see
     /// `align_block`).
     block: usize,
+    /// Monotonic forward block cursor for `shallow_block_for` probes so
+    /// repeated shallow probes at non-decreasing targets do not rescan
+    /// already-passed blocks.
+    probe_block: usize,
     /// Cached doc_id at `pos` (u32::MAX when exhausted).
     current_doc: u32,
     /// Lazily decoded doc_ids of `decoded_block`. Term frequencies are not
     /// decoded here — they are fetched individually only when scoring.
     decoded_docs: Vec<u32>,
     decoded_block: Option<usize>,
+    /// Cached compressed TF stream parameters for `decoded_block`.
+    decoded_tf: Option<(&'a [u8], usize, u8)>,
     /// Last posting position counted in the stats (avoid double-counting).
     counted_pos: Option<usize>,
 }
@@ -179,36 +185,63 @@ impl<'a> Cursor<'a> {
             list_bound,
             pos: 0,
             block: 0,
+            probe_block: 0,
             current_doc: u32::MAX,
-            decoded_docs: Vec::new(),
+            decoded_docs: Vec::with_capacity(crate::postings::DEFAULT_BLOCK_SIZE),
             decoded_block: None,
+            decoded_tf: None,
             counted_pos: None,
         };
         cursor.load_current(stats);
         cursor
     }
 
+    #[inline(always)]
     pub(crate) fn is_exhausted(&self) -> bool {
         self.pos >= self.term.df
     }
 
     /// Current doc_id, or u32::MAX when exhausted (sorts last).
+    #[inline(always)]
     pub(crate) fn doc_id(&self) -> u32 {
         self.current_doc
     }
 
+    #[inline(always)]
     pub(crate) fn list_max_score(&self) -> f32 {
         self.list_bound
     }
 
+    /// Upper bound and max_doc_id of the block holding the cursor's current posting.
+    #[inline(always)]
+    pub(crate) fn current_block_info(&self) -> (f32, u32) {
+        (
+            self.term.block_bound(self.block),
+            self.term.block_max_doc_ids[self.block],
+        )
+    }
+
+    /// Mark the cursor exhausted without decoding any further blocks.
+    #[inline(always)]
+    pub(crate) fn exhaust(&mut self) {
+        self.pos = self.term.df;
+        self.current_doc = u32::MAX;
+    }
+
     /// Bring `block` forward so it contains `pos`.
+    #[inline(always)]
     fn align_block(&mut self) {
-        while self.block < self.term.num_blocks() && self.term.block_end(self.block) <= self.pos {
+        let nb = self.term.num_blocks();
+        while self.block < nb && self.term.block_end(self.block) <= self.pos {
             self.block += 1;
+        }
+        if self.probe_block < self.block {
+            self.probe_block = self.block;
         }
     }
 
     /// Refresh the cached doc_id at `pos`, decoding its block if needed.
+    #[inline]
     fn load_current(&mut self, stats: &mut SearchStats) {
         if self.is_exhausted() {
             self.current_doc = u32::MAX;
@@ -216,7 +249,7 @@ impl<'a> Cursor<'a> {
         }
         self.align_block();
         if self.decoded_block != Some(self.block) {
-            self.term.decode_docs(self.block, &mut self.decoded_docs);
+            self.decoded_tf = self.term.decode_docs_cached(self.block, &mut self.decoded_docs);
             self.decoded_block = Some(self.block);
             stats.num_blocks_visited += 1;
         }
@@ -228,18 +261,25 @@ impl<'a> Cursor<'a> {
     }
 
     /// Term frequency of the current posting. Only called when the document
-    /// is actually scored; in the compressed source this is an O(1)
-    /// random-access read, so tfs of skipped postings are never decoded.
+    /// is actually scored; in the compressed source this uses cached header
+    /// offsets so `tf == 1` blocks return in a single branch.
+    #[inline(always)]
     pub(crate) fn current_tf(&self) -> u32 {
-        self.term
-            .tf_at(self.block, self.pos - self.term.block_start(self.block))
+        let within = self.pos - self.term.block_start(self.block);
+        if let Some((payload, tf_bit_base, tf_bits)) = self.decoded_tf {
+            crate::compress::block_tf_fast(payload, tf_bit_base, tf_bits, within)
+        } else {
+            self.term.tf_at(self.block, within)
+        }
     }
 
+    #[inline(always)]
     pub(crate) fn contribution(&self, doc_len: u32) -> f32 {
         self.term.contribution(self.current_tf(), doc_len)
     }
 
     /// Move to the next posting (after the current one was scored).
+    #[inline]
     pub(crate) fn next(&mut self, stats: &mut SearchStats) {
         self.pos += 1;
         self.load_current(stats);
@@ -247,6 +287,7 @@ impl<'a> Cursor<'a> {
 
     /// Advance to the first posting with doc_id >= target, skipping whole
     /// blocks via metadata wherever possible.
+    #[inline]
     pub(crate) fn seek(&mut self, target: u32, stats: &mut SearchStats) {
         if self.current_doc >= target {
             return; // also covers the exhausted case (u32::MAX)
@@ -254,13 +295,15 @@ impl<'a> Cursor<'a> {
         self.align_block();
         // Skip entire blocks that end before the target: their postings are
         // never decoded.
-        while self.block < self.term.num_blocks()
-            && self.term.block_max_doc_ids[self.block] < target
-        {
+        let nb = self.term.num_blocks();
+        while self.block < nb && self.term.block_max_doc_ids[self.block] < target {
             self.block += 1;
             stats.num_blocks_skipped += 1;
         }
-        if self.block >= self.term.num_blocks() {
+        if self.probe_block < self.block {
+            self.probe_block = self.block;
+        }
+        if self.block >= nb {
             self.pos = self.term.df;
             self.current_doc = u32::MAX;
             return;
@@ -270,7 +313,7 @@ impl<'a> Cursor<'a> {
         // exists). Decode the block first if this cursor hasn't yet.
         let start_idx = self.term.block_start(self.block);
         if self.decoded_block != Some(self.block) {
-            self.term.decode_docs(self.block, &mut self.decoded_docs);
+            self.decoded_tf = self.term.decode_docs_cached(self.block, &mut self.decoded_docs);
             self.decoded_block = Some(self.block);
             stats.num_blocks_visited += 1;
         }
@@ -282,18 +325,41 @@ impl<'a> Cursor<'a> {
 
     /// Block-max "shallow" probe: the upper bound and boundary of the block
     /// that would contain the first posting with doc_id >= target. Reads only
-    /// block metadata; does not move the cursor or decode anything. Returns
-    /// None if no remaining doc reaches `target`.
-    fn shallow_block_for(&self, target: u32) -> Option<(f32, u32)> {
-        let mut b = self.block;
-        while b < self.term.num_blocks() && self.term.block_max_doc_ids[b] < target {
+    /// block metadata; does not move the posting cursor or decode anything.
+    /// Uses `probe_block` to avoid rescanning skipped blocks on monotonic targets.
+    #[inline]
+    pub(crate) fn shallow_block_for(&mut self, target: u32) -> Option<(f32, u32)> {
+        let max_docs = self.term.block_max_doc_ids;
+        let nb = max_docs.len();
+        let mut b = self.probe_block.max(self.block);
+        if b < nb && b > self.block && max_docs[b - 1] >= target {
+            b = self.block;
+        }
+        while b < nb && max_docs[b] < target {
             b += 1;
         }
-        if b < self.term.num_blocks() {
-            Some((self.term.block_bound(b), self.term.block_max_doc_ids[b]))
+        self.probe_block = b;
+        if b < nb {
+            Some((self.term.block_bound(b), max_docs[b]))
         } else {
             None
         }
+    }
+}
+
+/// Insertion-sort compact 8-byte `(doc_id, cursor_idx)` handles in ascending `doc_id` order.
+/// Because WAND moves only 1 cursor on almost every iteration, insertion sort runs in ~O(C)
+/// register comparisons without moving ~256-byte `Cursor` structs in memory.
+#[inline(always)]
+fn sort_order(order: &mut [(u32, usize)]) {
+    for i in 1..order.len() {
+        let cur = order[i];
+        let mut j = i;
+        while j > 0 && order[j - 1].0 > cur.0 {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = cur;
     }
 }
 
@@ -306,13 +372,22 @@ pub fn search<I: SearchableIndex + ?Sized>(
     terms: &[String],
     k: usize,
 ) -> (Vec<SearchHit>, SearchStats) {
-    let mut unique_terms: Vec<&String> = Vec::with_capacity(terms.len());
+    let mut unique_terms: Vec<&str> = Vec::with_capacity(terms.len());
     for term in terms {
-        if !unique_terms.contains(&term) {
-            unique_terms.push(term);
+        let s = term.as_str();
+        if !unique_terms.contains(&s) {
+            unique_terms.push(s);
         }
     }
+    search_unique(index, &unique_terms, k)
+}
 
+/// Exact top-k Block-Max WAND search over pre-deduplicated query terms.
+pub(crate) fn search_unique<I: SearchableIndex + ?Sized>(
+    index: &I,
+    unique_terms: &[&str],
+    k: usize,
+) -> (Vec<SearchHit>, SearchStats) {
     let mut stats = SearchStats {
         num_docs_total: index.num_docs(),
         num_query_terms: unique_terms.len(),
@@ -324,7 +399,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
     }
 
     let mut cursors: Vec<Cursor> = Vec::with_capacity(unique_terms.len());
-    for term in &unique_terms {
+    for &term in unique_terms {
         if let Some(postings) = index.term_postings(term) {
             if postings.df > 0 {
                 cursors.push(Cursor::new(postings, &mut stats));
@@ -336,11 +411,16 @@ pub fn search<I: SearchableIndex + ?Sized>(
         return (Vec::new(), stats);
     }
 
+    let mut order: Vec<(u32, usize)> = cursors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.doc_id(), i))
+        .collect();
     let mut top_k = TopK::new(k);
 
     loop {
-        // Cursors ordered by current doc_id; exhausted cursors sort last.
-        cursors.sort_unstable_by_key(Cursor::doc_id);
+        // Order compact `(doc_id, cursor_idx)` handles; exhausted cursors sort last.
+        sort_order(&mut order);
         let threshold = top_k.threshold() as f64;
 
         // --- WAND pivot selection -------------------------------------
@@ -351,11 +431,11 @@ pub fn search<I: SearchableIndex + ?Sized>(
         // upper bound is <= threshold.
         let mut pivot = None;
         let mut acc = 0.0f64;
-        for (i, cursor) in cursors.iter().enumerate() {
-            if cursor.is_exhausted() {
+        for (i, &(d, ci)) in order.iter().enumerate() {
+            if d == u32::MAX {
                 break;
             }
-            acc += cursor.list_max_score() as f64;
+            acc += cursors[ci].list_max_score() as f64;
             if acc > threshold {
                 pivot = Some(i);
                 break;
@@ -366,7 +446,7 @@ pub fn search<I: SearchableIndex + ?Sized>(
             // threshold: the top-k is final.
             break;
         };
-        let pivot_doc = cursors[p].doc_id();
+        let pivot_doc = order[p].0;
         if pivot_doc == u32::MAX {
             break;
         }
@@ -380,15 +460,16 @@ pub fn search<I: SearchableIndex + ?Sized>(
         // than more.
         let admitted = index.next_live(pivot_doc);
         if admitted != pivot_doc {
-            for cursor in &mut cursors[..=p] {
-                cursor.seek(admitted, &mut stats);
+            for &mut (ref mut d, ci) in &mut order[..=p] {
+                cursors[ci].seek(admitted, &mut stats);
+                *d = cursors[ci].doc_id();
             }
             continue;
         }
         // Extend the pivot prefix over every cursor already positioned on
         // pivot_doc. Their contributions are part of pivot_doc's upper bound;
         // leaving them out would make the block-max skip below unsafe.
-        while p + 1 < cursors.len() && cursors[p + 1].doc_id() == pivot_doc {
+        while p + 1 < order.len() && order[p + 1].0 == pivot_doc {
             p += 1;
         }
 
@@ -400,23 +481,26 @@ pub fn search<I: SearchableIndex + ?Sized>(
         // fails.
         let mut block_bound = 0.0f64;
         let mut min_block_boundary = u32::MAX;
-        for cursor in &cursors[..=p] {
-            if let Some((block_max, boundary)) = cursor.shallow_block_for(pivot_doc) {
+        for &(_, ci) in &order[..=p] {
+            if let Some((block_max, boundary)) = cursors[ci].shallow_block_for(pivot_doc) {
                 block_bound += block_max as f64;
                 min_block_boundary = min_block_boundary.min(boundary);
             }
         }
 
         if block_bound > threshold {
-            if cursors[0].doc_id() == pivot_doc {
+            if order[0].0 == pivot_doc {
                 // All cursors up to the pivot are aligned on pivot_doc:
                 // score it exactly with BM25 in f64 to match pruning bounds.
                 let doc_len = index.doc_len(pivot_doc);
                 let mut score = 0.0f64;
-                for cursor in &mut cursors {
-                    if cursor.doc_id() == pivot_doc {
-                        score += cursor.contribution(doc_len) as f64;
-                        cursor.next(&mut stats);
+                for &mut (ref mut d, ci) in &mut order {
+                    if *d == pivot_doc {
+                        score += cursors[ci].contribution(doc_len) as f64;
+                        cursors[ci].next(&mut stats);
+                        *d = cursors[ci].doc_id();
+                    } else if *d > pivot_doc {
+                        break;
                     }
                 }
                 stats.num_docs_scored += 1;
@@ -431,15 +515,20 @@ pub fn search<I: SearchableIndex + ?Sized>(
                 // are never decoded at all. Documents in between match only
                 // cursors[0..p], whose summed upper bounds are <= threshold,
                 // so they are safely skipped.
-                let mut chosen = 0; // cursors[0].doc_id() < pivot_doc here
-                for (i, cursor) in cursors[..p].iter().enumerate().skip(1) {
-                    if cursor.doc_id() < pivot_doc
-                        && cursor.list_max_score() > cursors[chosen].list_max_score()
-                    {
-                        chosen = i;
+                let mut chosen_pos = 0; // order[0].0 < pivot_doc here
+                let mut chosen_bound = cursors[order[0].1].list_max_score();
+                for (pos, &(d, ci)) in order[..p].iter().enumerate().skip(1) {
+                    if d < pivot_doc {
+                        let b = cursors[ci].list_max_score();
+                        if b > chosen_bound {
+                            chosen_pos = pos;
+                            chosen_bound = b;
+                        }
                     }
                 }
-                cursors[chosen].seek(pivot_doc, &mut stats);
+                let ci = order[chosen_pos].1;
+                cursors[ci].seek(pivot_doc, &mut stats);
+                order[chosen_pos].0 = cursors[ci].doc_id();
             }
         } else {
             // Even the block-level bound cannot beat the threshold, so no
@@ -449,17 +538,22 @@ pub fn search<I: SearchableIndex + ?Sized>(
             // move only the cursor with the largest upper bound; every cursor
             // in 0..=p has doc_id <= pivot_doc < next_doc, so all qualify.
             let mut next_doc = min_block_boundary.saturating_add(1);
-            if let Some(next_cursor) = cursors.get(p + 1) {
-                next_doc = next_doc.min(next_cursor.doc_id());
+            if let Some(&(next_d, _)) = order.get(p + 1) {
+                next_doc = next_doc.min(next_d);
             }
             next_doc = next_doc.max(pivot_doc.saturating_add(1));
-            let mut chosen = 0;
-            for (i, cursor) in cursors[..=p].iter().enumerate().skip(1) {
-                if cursor.list_max_score() > cursors[chosen].list_max_score() {
-                    chosen = i;
+            let mut chosen_pos = 0;
+            let mut chosen_bound = cursors[order[0].1].list_max_score();
+            for (pos, &(_, ci)) in order[..=p].iter().enumerate().skip(1) {
+                let b = cursors[ci].list_max_score();
+                if b > chosen_bound {
+                    chosen_pos = pos;
+                    chosen_bound = b;
                 }
             }
-            cursors[chosen].seek(next_doc, &mut stats);
+            let ci = order[chosen_pos].1;
+            cursors[ci].seek(next_doc, &mut stats);
+            order[chosen_pos].0 = cursors[ci].doc_id();
         }
     }
 

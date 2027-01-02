@@ -132,13 +132,16 @@ for its top-k scoring. A refinement not implemented here: Variable BMW
 (Mallia, Ottaviano, Porciani, Suel, Venturini, SIGIR 2017) chooses block
 boundaries to minimize bound slack.
 
-**MaxScore** (Turtle & Flood 1995, `src/maxscore.rs`) *is* implemented and
-dispatched for queries of 5+ unique terms, where WAND pivoting weakens.
-Terms sorted by ascending upper bound split at the threshold: the
-non-essential prefix (combined bounds ≤ θ) is never iterated, only probed
-for candidates that already look competitive — with early abandonment as
-soon as partial score + remaining bounds ≤ θ. Both evaluators are exact and
-verified against the same naive oracle.
+**Block-Max MaxScore** (Turtle & Flood 1995 + per-block impact bounds,
+`src/maxscore.rs`) *is* implemented and dispatched for queries of 5+ unique
+terms, where WAND pivoting weakens. Terms sorted by ascending upper bound
+split at the threshold: essential cursors check their combined block-max bound
+before reading document lengths or unpacking TFs (jumping whole blocks when a
+single essential cursor is isolated), while the non-essential prefix (combined
+bounds ≤ θ) is never iterated, only probed backward using `shallow_block_for`
+block metadata to tighten the remaining bound and skip non-competitive blocks —
+with early abandonment as soon as partial score + remaining bounds ≤ θ. Both
+evaluators are exact and verified against the same naive oracle.
 
 Implementation choices that matter for speed (each verified
 behavior-preserving by the oracle tests; together ~2x on the home corpus):
