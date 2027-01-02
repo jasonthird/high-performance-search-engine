@@ -257,6 +257,16 @@ pub fn dot_f16_bytes(bytes: &[u8], query: &[f32]) -> f32 {
         // SAFETY: NEON is baseline on aarch64.
         return unsafe { dot_f16_neon(bytes, query) };
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime feature detection above verified AVX2, F16C, and FMA.
+            return unsafe { dot_f16_avx2(bytes, query) };
+        }
+    }
     #[cfg(not(target_arch = "aarch64"))]
     {
         dot_f16_scalar(bytes, query)
@@ -319,6 +329,51 @@ unsafe fn dot_f16_neon(bytes: &[u8], query: &[f32]) -> f32 {
         i += 8;
     }
     let mut acc = vaddvq_f32(acc0) + vaddvq_f32(acc1);
+    while i < n {
+        let h = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        acc += f16_to_f32_fast(h) * query[i];
+        i += 1;
+    }
+    acc
+}
+
+/// x86_64 AVX2 + F16C + FMA version of [`dot_f16_bytes`]: converts 8 FP16
+/// lanes per `_mm256_cvtph_ps` instruction (16 lanes per unrolled iteration)
+/// and accumulates with `_mm256_fmadd_ps`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn dot_f16_avx2(bytes: &[u8], query: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n = (bytes.len() / 2).min(query.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let h0 = _mm_loadu_si128(bytes.as_ptr().add(i * 2) as *const __m128i);
+        let h1 = _mm_loadu_si128(bytes.as_ptr().add((i + 8) * 2) as *const __m128i);
+        let f0 = _mm256_cvtph_ps(h0);
+        let f1 = _mm256_cvtph_ps(h1);
+        let q0 = _mm256_loadu_ps(query.as_ptr().add(i));
+        let q1 = _mm256_loadu_ps(query.as_ptr().add(i + 8));
+        acc0 = _mm256_fmadd_ps(f0, q0, acc0);
+        acc1 = _mm256_fmadd_ps(f1, q1, acc1);
+        i += 16;
+    }
+    if i + 8 <= n {
+        let h0 = _mm_loadu_si128(bytes.as_ptr().add(i * 2) as *const __m128i);
+        let f0 = _mm256_cvtph_ps(h0);
+        let q0 = _mm256_loadu_ps(query.as_ptr().add(i));
+        acc0 = _mm256_fmadd_ps(f0, q0, acc0);
+        i += 8;
+    }
+    let sum256 = _mm256_add_ps(acc0, acc1);
+    let hi128 = _mm256_extractf128_ps::<1>(sum256);
+    let sum128 = _mm_add_ps(_mm256_castps256_ps128(sum256), hi128);
+    let hi64 = _mm_movehl_ps(sum128, sum128);
+    let sum64 = _mm_add_ps(sum128, hi64);
+    let hi32 = _mm_shuffle_ps::<0x55>(sum64, sum64);
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(sum64, hi32));
     while i < n {
         let h = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
         acc += f16_to_f32_fast(h) * query[i];
@@ -462,6 +517,24 @@ mod tests {
             (simd - reference).abs() < tolerance,
             "simd {simd} vs reference {reference}"
         );
+
+        // Irregular lengths + subnormals + negative halfs across SIMD/tail boundaries.
+        let special = [0x0000u16, 0x8000, 0x0001, 0x03ff, 0x8001, 0xbc00, 0x3c00, 0x3555];
+        for &len in &[0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 64, 768] {
+            let mut sub_halfs = Vec::with_capacity(len);
+            for j in 0..len {
+                sub_halfs.push(special[j % special.len()]);
+            }
+            let sub_bytes: Vec<u8> = sub_halfs.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let sub_query: Vec<f32> = (0..len).map(|j| ((j % 7) as f32 - 3.0) * 0.25).collect();
+            let got = dot_f16_bytes(&sub_bytes, &sub_query);
+            let scalar = dot_f16_scalar(&sub_bytes, &sub_query);
+            let tol = scalar.abs().max(1.0) * 1e-4;
+            assert!(
+                (got - scalar).abs() < tol,
+                "len={len}: got {got} vs scalar {scalar}"
+            );
+        }
     }
 
     #[test]

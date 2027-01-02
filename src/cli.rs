@@ -261,9 +261,13 @@ enum Command {
     },
     /// Serve the HTTP search API.
     Serve {
-        /// Index directory.
+        /// Index directory. Defaults to the index built for `--root`, so a
+        /// repository indexed with `index-repo` needs no path here.
         #[arg(long)]
-        index: PathBuf,
+        index: Option<PathBuf>,
+        /// Repository whose index to serve (default: current directory).
+        #[arg(long)]
+        root: Option<PathBuf>,
         /// Listen address.
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
@@ -558,7 +562,9 @@ pub fn run() -> anyhow::Result<()> {
             top_k,
             url.as_deref(),
         ),
-        Command::Serve { index, addr } => cmd_serve(&index, &addr),
+        Command::Serve { index, root, addr } => {
+            cmd_serve(&resolve_index(index.as_deref(), root.as_deref())?, &addr)
+        }
         Command::Add {
             index,
             input,
